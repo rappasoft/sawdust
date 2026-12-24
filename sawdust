@@ -1,0 +1,1460 @@
+#!/usr/bin/env python3
+"""Sawdust: find what AI coding tools leave on this Mac, and remove only what you pick.
+
+  sawdust                       scan, then ask what to remove
+  sawdust --list                scan only
+  sawdust --set-folders DIR...  save where your projects live
+  sawdust --selftest            check the safety rules on throwaway data
+
+Every row is checked twice with the same rule: once to decide whether it may be ticked, and again right
+before it is removed. A check that cannot run locks the row; it never reads as "all clear".
+"""
+import calendar, filecmp, fnmatch, glob, json, os, re, shutil, subprocess, sys, tempfile, time
+from pathlib import Path
+
+HOME = Path.home()
+TEMP = Path(os.environ.get("SAWDUST_TEMP", "/private/tmp"))  # the override is for tests
+OLD_DAYS = 30           # transcripts older than this are offered
+RECENT_MINUTES = 120    # anything written to more recently counts as in use
+STALE_SECONDS = 600     # a delete that starts this long after the scan walks the disk again first
+MIN = dict(part=500e6, temp=100e6, build=50e6, copy=50e6, tool=10e6)  # smaller things are not worth a row
+COMMON_FOLDERS = ["Developer", "Projects", "Code", "Sites", "src", "dev", "workspace", "Documents/GitHub",
+                  "Documents/Projects", "Documents/Programming"]
+REBUILDABLE = ["node_modules", "Pods", "vendor", "build", "DerivedData", ".gradle", ".next", "target"]
+MANIFEST = {"node_modules": "package.json", "Pods": "Podfile", "vendor": "composer.json", "target": "Cargo.toml"}
+# git-ignored files that can always be made again
+NOISE = set(REBUILDABLE) | {
+    "dist", ".expo", ".turbo", ".cache", ".parcel-cache", ".vite", "coverage", ".nyc_output", "__pycache__",
+    ".pytest_cache", ".mypy_cache", ".ruff_cache", ".venv", "venv", ".tox", ".idea", ".vscode", ".fleet", ".zed",
+    "xcuserdata", ".cxx", ".kotlin", ".externalNativeBuild", ".swiftpm", ".build", ".bundle", ".sass-cache",
+    "logs", "tmp", "temp", ".tmp", ".DS_Store", "Thumbs.db", ".phpunit.cache", ".phpunit.result.cache",
+    ".php-cs-fixer.cache", ".eslintcache", ".stylelintcache", "local.properties", ".xcode.env.local",
+    ".dart_tool", ".angular", ".nuxt", ".output", ".svelte-kit", "SourcePackages", "settings.local.json"}
+NOISE_ENDS = (".log", ".tsbuildinfo", ".pyc", ".xcuserstate", ".hprof")
+NOISE_STARTS = ("storage/framework/", "storage/logs/", "storage/debugbar/", "storage/pail/", "bootstrap/cache/",
+                "public/hot")
+# git-ignored files that cannot: signing keys, databases, uploads
+PRECIOUS = ["*.keystore", "*.jks", "*.p8", "*.p12", "*.pfx", "*.pem", "*.key", "*.mobileprovision", "id_rsa",
+            "id_ed25519", "*.sqlite", "*.sqlite3", "*.db"]
+PRECIOUS_STARTS = ("storage/app/",)
+SYSTEM_DBS = {"information_schema", "mysql", "performance_schema", "sys"}
+CACHES = [  # (folder under home, starred: comes back by itself and nothing depends on it)
+    ("Library/Caches/Codex", True), ("Library/Caches/claude-*", True), ("Library/Caches/com.anthropic.*", True),
+    ("Library/Caches/com.openai.*", True), ("Library/Caches/com.electron.wispr-flow*", True),
+    ("Library/Logs/Claude", True), ("Library/Logs/com.openai.codex", True), ("Library/Logs/Wispr Flow", True),
+    ("Library/Application Support/Claude/Cache.noindex", True),
+    (".claude/cache", True), (".claude/debug", True), (".claude/telemetry", True),
+    (".codex/cache", True), (".codex/log", True),
+    # these return only when a tool downloads or builds them again, which can take a while
+    (".cache/claude", False), (".cache/opencode", False), (".cache/codex-runtimes", False),
+    ("Library/Application Support/Claude/simulator-builds", False),
+    (".gradle/caches", False), (".npm/_cacache", False), ("Library/Caches/CocoaPods", False),
+    ("Library/Caches/Homebrew", False), ("Library/Caches/Yarn", False),
+    ("Library/Developer/Xcode/DerivedData", False),
+]
+GROUPS = {  # title: what it is
+    "Caches and logs": "Downloaded or rebuilt again when a tool next needs them.",
+    "Chats and generated files": "Files Codex and Claude made while working, and old transcripts.",
+    "Temporary project copies": "Folders in /private/tmp and ~/.codex/tmp where AI sessions copied and built "
+                                "projects.",
+    "Dependencies and build output": "node_modules, vendor, Pods and build folders inside your projects. "
+                                     "Reinstall or rebuild to get them back.",
+    "Same project in several places": "Clones of one project. Pick which to remove. The last copy outside a "
+                                      "temporary folder is always kept.",
+    "Other AI tools": "Only remove a tool you stopped using. These may hold settings or logins.",
+    "iPhone and iPad simulators": "Simulated devices and everything installed on them.",
+    "Simulator runtimes": "The iOS versions simulators run. Remove them in Xcode > Settings > Components.",
+    "Android emulators": "Emulated Android devices.",
+    "Local MySQL databases": "Databases whose names look like test copies. Starred ones sit next to the app "
+                             "database they test.",
+    "Git worktrees": "Extra checkouts of a project. The branch stays in the main project.",
+    "Time Machine local snapshots": "This Mac's local Time Machine history. Snapshots hold on to files you "
+                                    "already deleted, so space does not come back until they go. Backups on "
+                                    "other disks are untouched.",
+}
+HINTS = [  # start of a lock reason: what the user can do about it
+    ("in use right now", "A running program has files open here. Quit that program, then press Rescan."),
+    ("changed in the last", "Something wrote here recently, so a session may still be using it. Rescan later."),
+    ("used in the last", "A session may still be using it. Rescan later."),
+    ("its project", "You or an AI session are working in this project right now. Rescan when that work is done."),
+    ("uncommitted work", "This checkout has changes that were never committed. Commit or discard them first."),
+    ("unpushed commits", "It holds commits that exist nowhere else. Push them first."),
+    ("commits on no branch", "It holds commits that are on no branch and would be lost. Put them on a branch."),
+    ("stashed work", "It holds stashed changes. Apply or drop the stash first."),
+    ("git cannot read it", "Git could not check this folder for unsaved work, so it is left alone."),
+    ("holds keys or data", "These files are not in git and no other copy of the project has them. Move them "
+                           "somewhere safe, or delete them yourself, then press Rescan."),
+    ("the checkout at", "Another checkout is built on this clone and would break. Remove that checkout first."),
+    ("git data here is used by", "Another clone borrows git data from this one and would break. Remove that "
+                                 "clone first."),
+    ("a project links into it", "A project uses files in here through a link and would break without them."),
+    ("locked with git", "This worktree was locked on purpose. Run git worktree unlock on it if you want it gone."),
+    ("git tracks it", "Git tracks files in here now, so it is no longer treated as build output."),
+    ("Gradle is running", "A Gradle build is running. Wait for it or stop it, then press Rescan."),
+    ("a Time Machine backup is running", "Wait for the backup to finish, then press Rescan."),
+    ("it is running", "Shut it down, then press Rescan."),
+    ("something is connected", "A program is connected to this database. Close it, then press Rescan."),
+    ("cannot", "A safety check could not run here, so it is left alone."),
+    ("the only copy", "Every other copy is gone or sits in a temporary folder, so this one stays."),
+    ("app data", "The app needs this file. Clear it from inside the app instead."),
+    ("never deleted", "The tools still need this data. It is listed so you can see where the space is."),
+]
+
+
+# --- small helpers ------------------------------------------------------------
+
+def run(*cmd, timeout=900):
+    # GIT_OPTIONAL_LOCKS=0: looking at a checkout must not write to it. Without it `git status` rewrites
+    # .git/index, and the folder then looks as if something had just changed it
+    try:
+        return subprocess.run([str(c) for c in cmd], capture_output=True, text=True, errors="replace",
+                              timeout=timeout, env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"))
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return subprocess.CompletedProcess(cmd, 1, "", str(error))
+
+
+def ask(*cmd):
+    """Output of a command a safety check relies on. A failure must never read as 'all clear'."""
+    result = run(*cmd)
+    if result.returncode:
+        raise RuntimeError(f"{Path(str(cmd[0])).name} failed: {result.stderr.strip()[:160] or 'no output'}")
+    return result.stdout
+
+
+def check(*cmd):
+    """Run a command that changes something; raise if it did not work."""
+    result = run(*cmd)
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or "command failed")
+    return result.stdout
+
+
+def size_of(*paths):
+    """Bytes on disk."""
+    paths = [str(p) for p in paths]
+    total = 0
+    for start in range(0, len(paths), 500):
+        out = run("du", "-skx", *paths[start:start + 500]).stdout
+        total += sum(int(line.split("\t")[0]) for line in out.splitlines() if line.split("\t")[0].isdigit()) * 1024
+    return total
+
+
+def human(size):
+    if size is None:
+        return "?"
+    return f"{size / 1e9:.1f} GB" if size >= 1e8 else f"{size / 1e6:.0f} MB"
+
+
+def short(path):
+    return str(path).replace(str(HOME), "~", 1)
+
+
+def listing(names, limit=3):
+    names = sorted(names)
+    return ", ".join(names[:limit]) + (f" and {len(names) - limit} more" if len(names) > limit else "")
+
+
+def inside(path, folder):
+    path, folder = os.path.realpath(path), os.path.realpath(folder)
+    return path == folder or path.startswith(folder + "/")
+
+
+def outermost(paths):
+    """Drop folders that sit inside another one in the list, so nothing is walked twice."""
+    real = sorted({os.path.realpath(p) for p in paths})
+    return [Path(p) for p in real if not any(p.startswith(other + "/") for other in real)]
+
+
+def named(names):
+    """find(1) test matching any of the names."""
+    test = []
+    for name in names:
+        test += ["-o", "-name", name]
+    return ["("] + test[1:] + [")"]
+
+
+def log(text):
+    """Everything removed is written down, so it can be found again in the Trash."""
+    try:
+        path = HOME / "Library/Logs/sawdust.log"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a") as file:
+            file.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {text}\n")
+    except OSError:
+        pass  # a full disk must not turn a finished delete into a reported failure
+
+
+def hint(reason):
+    return next((text for start, text in HINTS if reason.startswith(start)), "")
+
+
+# --- rows and delete steps ----------------------------------------------------
+
+def item(group, name, size, delete=None, safe=False, note="", caution="", reason=""):
+    """One row. Without `delete` it is shown but cannot be removed, and `reason` says why."""
+    assert group in GROUPS, group
+    if not delete and not reason:
+        reason = "never deleted by this app"
+    return dict(group=group, name=name, size=size, delete=delete, safe=bool(safe and delete), note=note,
+                caution=caution, reason=reason)
+
+
+def action(how, reason, do):
+    """A delete step. `how` is 'trash' or 'gone' and is set here, where the step is built, so what the
+    user is told cannot drift from what happens. `reason()` is asked again right before `do()` runs."""
+    assert how in ("trash", "gone"), how
+
+    def delete():
+        why = reason()
+        if why:
+            raise RuntimeError(f"left alone: {why}")
+        do()
+    delete.how = how
+    return delete
+
+
+def offer(group, name, size, how, state, do, safe=False, note=""):
+    """A row that may be removed. `state(fresh)` returns (why it must stay, what else goes with it); the
+    same function decides now and again at delete time."""
+    def reason(fresh):
+        try:
+            return state(fresh)
+        except RuntimeError as error:
+            return f"cannot check it ({error})", ""
+    why, caution = reason(False)
+    if why:
+        return item(group, name, size, reason=why)
+    return item(group, name, size, action(how, lambda: reason(True)[0], do), safe, note, caution)
+
+
+# --- ways of removing ---------------------------------------------------------
+
+def empty_folder(folder):
+    """Delete what is inside a cache folder. Links are removed, never followed."""
+    if folder.is_symlink():
+        raise RuntimeError("it is a link, left alone")
+    for child in folder.iterdir():
+        if child.is_symlink() or child.is_file():
+            child.unlink()
+        else:
+            shutil.rmtree(child)
+    log(f"emptied {folder}")
+
+
+def trash(*paths, bin_dir=None):
+    """Move to the Trash. `bin_dir` is only for tests."""
+    for path in paths:
+        if os.path.islink(path):
+            raise RuntimeError("it is a link, left alone")
+        if not os.path.exists(path):
+            raise RuntimeError("it is already gone")
+        if bin_dir:
+            os.rename(path, Path(bin_dir) / f"{Path(path).name}-{time.time_ns()}")
+        elif os.path.exists("/usr/bin/trash"):
+            log(check("/usr/bin/trash", "-v", path).strip().lstrip("# ") or f"moved {path} to the Trash")
+        else:
+            # shortcut: no /usr/bin/trash on this macOS, so no Put Back; upgrade by calling
+            # FileManager.trashItem. rename never copies, so another disk fails instead of filling this one
+            target = HOME / ".Trash" / f"{Path(path).name} {time.strftime('%H-%M-%S')}-{time.time_ns() % 1000}"
+            os.rename(path, target)
+            log(f'Moved "{path}" to "{target}"')
+
+
+def trash_keeping_paths(paths, root, bin_dir=None):
+    """Trash many files as one folder laid out as they were, so they can be put back."""
+    stage = root.parent / f"{root.name} older than {OLD_DAYS} days ({time.strftime('%Y-%m-%d %H.%M.%S')})"
+    for path in paths:
+        destination = stage / path.relative_to(root)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        os.rename(path, destination)
+    if stage.exists():
+        trash(stage, bin_dir=bin_dir)
+
+
+def remove_worktree(repo, path, bin_dir=None):
+    trash(path, bin_dir=bin_dir)
+    # not `git worktree prune`: that would also drop every other missing worktree of this project
+    result = run("git", "-C", repo, "worktree", "remove", path)
+    log(f"removed worktree entry {path}" if result.returncode == 0 else
+        f"worktree entry {path} left for git to prune: {result.stderr.strip()[:120]}")
+
+
+# --- where to look ------------------------------------------------------------
+
+def settings_file():
+    return HOME / ".config/sawdust.json"
+
+
+def saved_folders():
+    try:
+        folders = json.loads(settings_file().read_text())["folders"]
+    except (OSError, ValueError, KeyError):
+        folders = [HOME / name for name in COMMON_FOLDERS]
+    return outermost(f for f in folders if Path(f).is_dir())
+
+
+def save_folders(folders):
+    resolved = [str(Path(f).expanduser().resolve()) for f in folders]
+    missing = [f for f in resolved if not Path(f).is_dir()]
+    if missing or not resolved:
+        raise SystemExit(f"not a folder: {', '.join(missing) or '(none given)'}")
+    settings_file().parent.mkdir(parents=True, exist_ok=True)
+    settings_file().write_text(json.dumps({"folders": resolved}, indent=2))
+
+
+def project_roots():
+    extra = [HOME / "Documents/Codex", HOME / ".codex/worktrees"]
+    return outermost(saved_folders() + [f for f in extra if f.is_dir()])
+
+
+def temp_roots():
+    return [TEMP, HOME / ".codex/tmp"]
+
+
+def temp_dirs():
+    """Your own folders directly inside the temp roots. claude-* holds live session scratchpads."""
+    found = []
+    for root in temp_roots():
+        if not root.is_dir():
+            continue
+        for folder in sorted(root.iterdir()):
+            try:
+                mine = folder.is_dir() and not folder.is_symlink() and folder.stat().st_uid == os.getuid()
+            except OSError:
+                continue
+            if mine and not folder.name.startswith("claude-"):
+                found.append(folder)
+    return found
+
+
+def in_temp(path):
+    return any(inside(path, root) for root in temp_roots())
+
+
+def leftover_area(path):
+    """Places that only hold AI leftovers, so a link living there is not a real project's."""
+    return in_temp(path) or any(inside(path, area) for area in (HOME / "Documents/Codex", HOME / ".codex"))
+
+
+# --- one walk of the disk, shared by every check ------------------------------
+
+_index = {}  # name: (built at, value)
+
+
+def cached(name, build):
+    if name not in _index:
+        _index[name] = (time.time(), build())
+    return _index[name][1]
+
+
+def refresh_if_stale():
+    """A window left open for hours must not vouch for today's folders."""
+    for name, (built, _) in list(_index.items()):
+        if time.time() - built > STALE_SECONDS:
+            del _index[name]
+
+
+def tree():
+    """Git folders, dependency folders and symlinks in every place we look at."""
+    def build():
+        sites = [HOME / "Library/Application Support/Herd/config/valet/Sites", HOME / ".config/valet/Sites"]
+        roots = outermost(project_roots() + temp_dirs() + [s for s in sites if s.is_dir()])
+        found = dict(gits=[], deps=[], links=[], unread=[])
+        if not roots:
+            return found
+        walk = run("find", *roots, "(", "-type", "d", *named(REBUILDABLE), "-prune", "-print0", ")",
+                   "-o", "(", "-name", ".git", "-print0", "-prune", ")", "-o", "(", "-type", "l", "-print0", ")",
+                   timeout=3600)
+        if walk.returncode and not walk.stdout:
+            raise RuntimeError(f"could not walk the project folders: {walk.stderr.strip()[:160]}")
+        found["unread"] = [line.strip() for line in walk.stderr.splitlines() if line.strip()]
+        links = []
+        for path in filter(None, walk.stdout.split("\0")):
+            if os.path.basename(path) == ".git":
+                found["gits"].append(Path(path))
+            elif os.path.islink(path):
+                links.append(path)
+            else:
+                found["deps"].append(Path(path))
+        # composer path repositories and npm links sit one or two levels inside a dependency folder
+        inner = [str(d) for d in found["deps"] if d.name in ("node_modules", "vendor")]
+        for start in range(0, len(inner), 200):
+            out = run("find", *inner[start:start + 200], "-maxdepth", "2", "-type", "l", "-not", "-path",
+                      "*/.bin/*", "-print0").stdout
+            links += filter(None, out.split("\0"))
+        found["links"] = [(link, os.path.realpath(link)) for link in links]
+        return found
+    return cached("tree", build)
+
+
+def repo_key(repo):
+    """Same key for every clone of one project: its origin, or its first commit."""
+    url = run("git", "-C", repo, "remote", "get-url", "origin").stdout.strip()
+    if url and not url.startswith(("/", ".", "file:")):
+        return re.sub(r"\.git$", "", url.split("://")[-1].split("@")[-1].replace(":", "/")).lower()
+    return run("git", "-C", repo, "rev-list", "--max-parents=0", "HEAD").stdout.split("\n")[0]
+
+
+def clones():
+    """Full clones by project, and which clone borrows git objects from which folder."""
+    def build():
+        by_key, borrows = {}, []
+        for git in tree()["gits"]:
+            if not git.is_dir():
+                continue
+            key = repo_key(git.parent)
+            if key:
+                by_key.setdefault(key, []).append(git.parent)
+            alternates = git / "objects/info/alternates"
+            if alternates.is_file():
+                for line in alternates.read_text(errors="replace").splitlines():
+                    if line.strip():
+                        borrows.append((git.parent, os.path.realpath(os.path.join(git, "objects", line.strip()))))
+        return by_key, borrows
+    return cached("clones", build)
+
+
+# --- is anything using it -----------------------------------------------------
+
+_open_paths = None
+
+
+def open_paths(fresh=False):
+    global _open_paths
+    if fresh or _open_paths is None:
+        # -n -P skip host and port lookups, which made this take 12 seconds instead of 0.3
+        out = run("lsof", "-n", "-P", "-w", "-u", str(os.getuid()), "-Fn", timeout=120).stdout
+        _open_paths = [line[1:] for line in out.splitlines() if line.startswith("n/")] or None
+        if not _open_paths:
+            raise RuntimeError("lsof could not say what is in use")
+    return _open_paths
+
+
+def has_open(folder, fresh=False):
+    real = os.path.realpath(folder)
+    return any(path == real or path.startswith(real + "/") for path in open_paths(fresh))
+
+
+def in_use(folder, fresh=False):
+    """Why a folder looks busy, or None."""
+    if has_open(folder, fresh):
+        return "in use right now"
+    if ask("find", os.path.realpath(folder), "-mmin", f"-{RECENT_MINUTES}", "-print", "-quit"):
+        return f"changed in the last {RECENT_MINUTES // 60} hours"
+    return None
+
+
+def project_busy(folder, fresh=False):
+    """Why a dependency folder is busy: it, or the project around it, is being worked on."""
+    top = run("git", "-C", folder.parent, "rev-parse", "--show-toplevel").stdout.strip()
+    if not top:
+        return "cannot find its project"
+    if has_open(top, fresh):
+        return "its project is open in a running program"
+    if ask("find", top, *named(REBUILDABLE), "-prune", "-o", "-mmin", f"-{RECENT_MINUTES}", "-print", "-quit"):
+        return f"its project changed in the last {RECENT_MINUTES // 60} hours"
+    return in_use(folder, fresh)
+
+
+def recently(iso):
+    """True when a time such as 2026-01-31T10:00:00Z is within RECENT_MINUTES."""
+    try:
+        then = calendar.timegm(time.strptime(iso, "%Y-%m-%dT%H:%M:%SZ"))
+    except (TypeError, ValueError):
+        return False
+    return time.time() - then < RECENT_MINUTES * 60
+
+
+# --- does anything else lean on it --------------------------------------------
+
+def links_into(folder):
+    """Symlinks living outside `folder` that point into it: [(link, it belongs to a real project)]."""
+    real = os.path.realpath(folder)
+    found = []
+    for link, target in tree()["links"]:
+        if ((target == real or target.startswith(real + "/")) and not inside(os.path.dirname(link), real)
+                and os.path.exists(link) and os.path.realpath(link) == target):
+            found.append((link, not leftover_area(os.path.dirname(link))))
+    return found
+
+
+def lean(link):
+    parent = os.path.dirname(link)
+    if os.path.basename(parent) == "Sites" and "valet" in parent:
+        return f"the Herd site {os.path.basename(link)} is served from it"
+    return f"{short(link)} links into it"
+
+
+def link_cautions(folder):
+    leaning = links_into(folder)
+    return [f"{lean(link)} and will stop working" for link, _ in leaning[:3]] + (
+        [f"{len(leaning) - 3} more links point into it"] if len(leaning) > 3 else [])
+
+
+def dependents(repo, folder):
+    """Why removing `folder` would break a checkout outside it that is built on the clone at `repo`."""
+    for line in ask("git", "-C", repo, "worktree", "list", "--porcelain").splitlines():
+        path = line[9:] if line.startswith("worktree ") else ""
+        if path and os.path.isdir(path) and not inside(path, folder) and not inside(path, repo):
+            return f"the checkout at {short(path)} is built on it"
+    store = os.path.realpath(Path(repo) / ".git")
+    for other, objects in clones()[1]:
+        if (objects + "/").startswith(store + "/") and not inside(other, folder):
+            return f"git data here is used by {short(other)}"
+    return None
+
+
+# --- unsaved work -------------------------------------------------------------
+
+def keep_reason(checkout):
+    """Why a git checkout must stay: tracked or untracked work in it exists nowhere else."""
+    status = run("git", "-C", checkout, "status", "--porcelain", "--untracked-files=normal")
+    if status.returncode:
+        return "git cannot read it"
+    if status.stdout.strip():
+        return "uncommitted work"
+    if not run("git", "-C", checkout, "for-each-ref", "--contains", "HEAD", "--count=1", "refs/heads",
+               "refs/remotes").stdout.strip():
+        return "commits on no branch"
+    return None
+
+
+def unpushed(repo):
+    """Why a whole clone must stay: its branches and stashes go with it."""
+    if ask("git", "-C", repo, "log", "--branches", "--not", "--remotes", "-1", "--format=%h").strip():
+        return "unpushed commits"
+    if ask("git", "-C", repo, "stash", "list").strip():
+        return "stashed work"
+    return None
+
+
+def noise(rel):
+    return (any(part in NOISE for part in Path(rel).parts) or rel.rstrip("/").endswith(NOISE_ENDS)
+            or rel.startswith(NOISE_STARTS))
+
+
+def precious(rel):
+    return rel.startswith(PRECIOUS_STARTS) or any(fnmatch.fnmatch(os.path.basename(rel), p) for p in PRECIOUS)
+
+
+def files_in(checkout, rel, limit=300):
+    """Files under checkout/rel that are not noise, as paths from the checkout; None when too many."""
+    found = []
+    for root, dirs, names in os.walk(checkout / rel):
+        base = os.path.relpath(root, checkout)
+        dirs[:] = [d for d in dirs if not noise(f"{base}/{d}/") and not os.path.islink(os.path.join(root, d))]
+        for name in names:
+            if noise(f"{base}/{name}") or os.path.islink(os.path.join(root, name)):
+                continue
+            found.append(f"{base}/{name}")
+            if len(found) > limit:
+                return None
+    return found
+
+
+def siblings(checkout, folder):
+    """Other checkouts of the same project that stay behind: its worktrees and other clones. Ones inside
+    the folder being removed, or in a temporary folder, do not count."""
+    paths = [line[9:] for line in ask("git", "-C", checkout, "worktree", "list", "--porcelain").splitlines()
+             if line.startswith("worktree ")]
+    paths += clones()[0].get(repo_key(checkout), [])
+    kept = {os.path.realpath(p) for p in paths if os.path.isdir(p) and not inside(p, folder) and not in_temp(p)}
+    return [Path(p) for p in sorted(kept)]
+
+
+def extras(checkout, folder):
+    """Files git ignores here that no remaining checkout of the project has: (keys or data, the rest)."""
+    out = ask("git", "-C", checkout, "status", "--porcelain", "-z", "--ignored", "--untracked-files=normal")
+    others = None
+    keys, rest = [], []
+    for entry in out.split("\0"):
+        rel = entry[3:].rstrip("/")
+        here = Path(checkout) / rel
+        if not entry.startswith("!! ") or noise(rel) or here.is_symlink():
+            continue
+        names = files_in(Path(checkout), rel) if here.is_dir() else [rel]
+        if names is None:  # too many to compare one by one, so assume they are unique
+            (keys if precious(rel + "/") else rest).append(f"{rel}/ (many files)")
+            continue
+        if others is None:
+            others = siblings(checkout, folder)
+        for name in names:
+            path = Path(checkout) / name
+            try:
+                same = path.stat().st_size == 0 or any(
+                    (other / name).is_file() and filecmp.cmp(path, other / name, shallow=False) for other in others)
+            except OSError:
+                same = False
+            if not same:
+                (keys if precious(name) else rest).append(name)
+    return keys, rest
+
+
+def plain_state(folder, fresh=False):
+    """(why it must stay, what else goes with it) for a folder treated as plain files."""
+    reason = in_use(folder, fresh)
+    return reason, "" if reason else "; ".join(link_cautions(folder))
+
+
+def folder_state(folder, fresh=False, ignored=True):
+    """(why it must stay, what else goes with it) for a folder that may hold git checkouts."""
+    folder = Path(folder)
+    cautions = []
+    # no size or depth cut-off: a missed checkout would be lost work
+    gits = ask("find", folder, "-name", "node_modules", "-prune", "-o", "-name", ".git", "-print0", "-prune")
+    for git in filter(None, gits.split("\0")):
+        repo = Path(git).parent
+        where = "" if repo == folder else f" in {repo.relative_to(folder)}"
+        reason = keep_reason(repo)
+        if not reason and Path(git).is_dir():
+            reason = unpushed(repo) or dependents(repo, folder)
+        if reason:
+            return reason + where, ""
+        if ignored:
+            keys, rest = extras(repo, folder)
+            if keys:
+                return f"holds keys or data found nowhere else{where}: {listing(keys)}", ""
+            if rest:
+                cautions.append(f"also removes files git ignores that are found nowhere else{where}: "
+                                f"{listing(rest)}")
+    reason = in_use(folder, fresh)
+    if reason:
+        return reason, ""
+    cautions += link_cautions(folder)
+    return None, "; ".join(cautions[:3] + ([f"{len(cautions) - 3} more warnings"] if len(cautions) > 3 else []))
+
+
+# --- finders ------------------------------------------------------------------
+
+def cache_state(folder, fresh=False):
+    if ".gradle" in folder.parts and run("pgrep", "-f", "GradleDaemon").returncode == 0:
+        return "Gradle is running", ""
+    real = [link for link, real_project in links_into(folder) if real_project]
+    if real:  # deleted for good, so a project that depends on it must not find it missing
+        return f"a project links into it: {short(real[0])}", ""
+    return plain_state(folder, fresh)
+
+
+def caches():
+    for pattern, starred in CACHES:
+        for path in sorted(glob.glob(str(HOME / pattern))):
+            folder = Path(path)
+            if folder.is_dir() and not folder.is_symlink():
+                yield offer("Caches and logs", path, size_of(folder), "gone",
+                            lambda fresh=False, f=folder: cache_state(f, fresh), lambda f=folder: empty_folder(f),
+                            safe=starred, note="" if starred else "comes back when a tool downloads or builds "
+                                                                  "it again")
+
+
+def inside_repo(folder):
+    """True when the folder is part of some git checkout, so its files may be uncommitted work."""
+    return run("git", "-C", folder, "rev-parse", "--is-inside-work-tree").stdout.strip() == "true"
+
+
+def chat_parts(chat):
+    """Big subfolders of a locked chat that are plain files, not part of any git checkout."""
+    for child in sorted(chat.glob("*/*")):
+        if not child.is_dir() or child.is_symlink():
+            continue
+        size = size_of(child)
+        if (size < MIN["part"] or inside_repo(child)
+                or run("find", child, "-name", ".git", "-print", "-quit").stdout.strip()):
+            continue
+        yield offer("Chats and generated files", str(child), size, "trash",
+                    lambda fresh=False, c=child: folder_state(c, fresh), lambda c=child: trash(c),
+                    note="inside a locked chat folder")
+
+
+def old_transcripts(root):
+    cutoff = time.time() - OLD_DAYS * 86400
+    return [p for p in root.rglob("*.jsonl") if p.is_file() and not p.is_symlink() and "memory" not in p.parts
+            and p.stat().st_mtime < cutoff]
+
+
+def outputs():
+    group = "Chats and generated files"
+    for chat in sorted((HOME / "Documents/Codex").glob("*/*")):
+        if chat.is_dir() and not chat.is_symlink():
+            row = offer(group, str(chat), size_of(chat), "trash",
+                        lambda fresh=False, c=chat: folder_state(c, fresh), lambda c=chat: trash(c),
+                        note="Codex chat folder")
+            yield row
+            if not row["delete"]:
+                yield from chat_parts(chat)
+    notes = {".codex/generated_images": "images Codex made; chats that show them lose them",
+             ".codex/archived_sessions": "archived Codex chats; they can no longer be opened",
+             ".claude/file-history": "undo history for Claude Code edits"}
+    for name, note in notes.items():
+        folder = HOME / name
+        if folder.is_dir() and not folder.is_symlink():
+            yield offer(group, str(folder), size_of(folder), "trash",
+                        lambda fresh=False, f=folder: plain_state(f, fresh), lambda f=folder: trash(f), note=note)
+    for label, name in (("Claude", ".claude/projects"), ("Codex", ".codex/sessions")):
+        root = HOME / name
+        if not root.is_dir():
+            continue
+        old = old_transcripts(root)
+        old_size = size_of(*old)
+        yield item(group, f"{root}: recent transcripts, memory and tool output", max(0, size_of(root) - old_size))
+        if old:
+            # the list is made again at delete time: a chat resumed since the scan is no longer old
+            yield offer(group, f"{label} transcripts older than {OLD_DAYS} days ({len(old)} files)", old_size,
+                        "trash", lambda fresh=False: (None, ""),
+                        lambda r=root: trash_keeping_paths(old_transcripts(r), r),
+                        note="those chats can no longer be resumed")
+    sessions = HOME / "Library/Application Support/Claude/local-agent-mode-sessions"
+    if sessions.is_dir():
+        yield item(group, str(sessions), size_of(sessions),
+                   reason="delete these sessions from inside the Claude app")
+    for path in [*sorted(HOME.glob(".codex/*.sqlite")), HOME / "Documents/ChatGPT"]:
+        if path.exists() and size_of(path) > 100e6:
+            yield item(group, str(path), size_of(path), reason="app data")
+
+
+def temp_folders():
+    for folder in temp_dirs():
+        size = size_of(folder)
+        if size >= MIN["temp"]:
+            yield offer("Temporary project copies", str(folder), size, "trash",
+                        lambda fresh=False, f=folder: folder_state(f, fresh), lambda f=folder: trash(f))
+
+
+def rebuildable(folder):
+    """True only for dependency or build output that git does not track."""
+    parent, name = folder.parent, folder.name
+    if folder.is_symlink() or (name in MANIFEST and not (parent / MANIFEST[name]).exists()):
+        return False
+    tracked = run("git", "-C", parent, "ls-files", "--", name)
+    if tracked.returncode or tracked.stdout.strip():
+        return False  # not in a git project, or git tracks something in it
+    # "build" can be hand-written source, so it must also be ignored
+    return name != "build" or run("git", "-C", parent, "check-ignore", "-q", name).returncode == 0
+
+
+def build_state(folder, fresh=False):
+    if not rebuildable(folder):
+        return "git tracks it, or it is no longer inside a git project", ""
+    reason = project_busy(folder, fresh)
+    # a package installed from source may hold edits of its own
+    return (reason, "") if reason else folder_state(folder, fresh, ignored=False)
+
+
+def build_folders():
+    for folder in tree()["deps"]:
+        if not rebuildable(folder):
+            continue
+        size = size_of(folder)
+        if size >= MIN["build"]:
+            yield offer("Dependencies and build output", str(folder), size, "trash",
+                        lambda fresh=False, f=folder: build_state(f, fresh), lambda f=folder: trash(f))
+
+
+def copy_state(repo, others, fresh=False):
+    if not any(other.is_dir() and not in_temp(other) for other in others):
+        return "the only copy outside temporary folders", ""
+    return folder_state(repo, fresh)
+
+
+def project_copies():
+    for group in clones()[0].values():
+        for repo in sorted(group) if len(group) > 1 else []:
+            size = size_of(repo)
+            if size < MIN["copy"]:
+                continue
+            others = [other for other in group if other != repo]
+            last = run("git", "-C", repo, "log", "-1", "--format=%cs").stdout.strip() or "?"
+            also = short(others[0]) + (f" and {len(others) - 1} more" if others[1:] else "")
+            yield offer("Same project in several places", str(repo), size, "trash",
+                        lambda fresh=False, r=repo, o=others: copy_state(r, o, fresh), lambda r=repo: trash(r),
+                        note=f"also at {also}; last commit {last}")
+
+
+def other_tools():
+    names = [".cursor", ".codeium", ".gemini", ".ollama", ".openclaw", ".antigravity", ".zencoder", ".junie",
+             ".grokbot", ".happier", ".aitk", ".lmstudio", ".windsurf"]
+    for name in names:
+        folder = HOME / name
+        if folder.is_dir() and not folder.is_symlink():
+            size = size_of(folder)
+            if size > MIN["tool"]:
+                yield offer("Other AI tools", str(folder), size, "trash",
+                            lambda fresh=False, f=folder: plain_state(f, fresh), lambda f=folder: trash(f),
+                            note="may hold settings or logins")
+
+
+def sim_devices():
+    result = run("xcrun", "simctl", "list", "devices", "-j", timeout=120)
+    if result.returncode:
+        return None
+    return {d["udid"]: dict(d, runtime=runtime.rsplit(".", 1)[-1])
+            for runtime, devices in json.loads(result.stdout)["devices"].items() for d in devices}
+
+
+def sim_reason(device):
+    if device is None:
+        return "cannot check whether it is running"
+    if device.get("state") != "Shutdown":
+        return "it is running"
+    if recently(device.get("lastUsedAt")):
+        return f"used in the last {RECENT_MINUTES // 60} hours"
+    return None
+
+
+def simulators():
+    def erase(udid, name):
+        check("xcrun", "simctl", "delete", udid)
+        log(f"deleted simulator {name} ({udid})")
+
+    for udid, device in (sim_devices() or {}).items():
+        used = (device.get("lastUsedAt") or "never")[:10]
+        yield offer("iPhone and iPad simulators", f"{device['name']} [{device['runtime']}]",
+                    device.get("dataPathSize", 0), "gone",
+                    lambda fresh=False, u=udid, d=device: (
+                        sim_reason((sim_devices() or {}).get(u) if fresh else d), ""),
+                    lambda u=udid, n=device["name"]: erase(u, n), note=f"last used {used}")
+
+
+def runtimes():
+    result = run("xcrun", "simctl", "runtime", "list", "-j", timeout=120)
+    if result.returncode:
+        return
+    for runtime in json.loads(result.stdout).values():
+        yield item("Simulator runtimes",
+                   f"{runtime.get('runtimeIdentifier', '?').rsplit('.', 1)[-1]} {runtime.get('version', '')}",
+                   runtime.get("sizeBytes", 0), reason="remove it in Xcode > Settings > Components")
+
+
+def avd_reason(folder):
+    # multiinstance.lock stays behind after a shutdown, so only this lock means "running"
+    if (folder / "hardware-qemu.ini.lock").exists():
+        return "it is running"
+    running = run("pgrep", "-fl", "qemu-system|/emulator").stdout
+    return "it is running" if re.search(rf"(@|-avd\s+){re.escape(folder.stem)}(\s|$)", running) else None
+
+
+def emulators():
+    for folder in sorted((HOME / ".android/avd").glob("*.avd")):
+        if folder.is_symlink():
+            continue
+        ini = folder.with_suffix(".ini")
+        yield offer("Android emulators", folder.stem, size_of(folder), "trash",
+                    lambda fresh=False, f=folder: (avd_reason(f), ""),
+                    lambda f=folder, i=ini: trash(*[p for p in (f, i) if p.exists()]))
+
+
+def test_db(name, names):
+    """(looks like a test database, its app database exists too) from the name alone."""
+    match = re.search(r"(^|_)testing(_|$)|_test(_|$)", name)
+    if name in SYSTEM_DBS or not match:
+        return False, False
+    return True, name[:match.start()] in names
+
+
+def databases():
+    clients = sorted(glob.glob("/Users/Shared/DBngin/mysql/*/bin/mysql"))
+    client = shutil.which("mysql") or (clients[-1] if clients else None)
+    if not client:
+        return
+    base = [client, "-uroot", "-h127.0.0.1", "--connect-timeout=5", "-N", "-B", "-e"]
+    result = run(*base, "select s.schema_name, coalesce(sum(t.data_length + t.index_length), 0) "
+                        "from information_schema.schemata s left join information_schema.tables t "
+                        "on t.table_schema = s.schema_name group by s.schema_name")
+    if result.returncode:
+        return  # no local MySQL to look at
+    found = dict((n, int(float(s))) for n, s in (line.split("\t") for line in result.stdout.splitlines()))
+
+    def drop(name):
+        check(*base, "drop database `%s`" % name.replace("`", "``"))
+        log(f"dropped database {name}")
+
+    def busy(name):
+        out = run(*base, "select count(*) from information_schema.processlist where db = '%s'"
+                  % name.replace("\\", "\\\\").replace("'", "''"))
+        if out.returncode:
+            return "cannot check whether it is in use"
+        return None if out.stdout.strip() == "0" else "something is connected to it"
+
+    for name, size in found.items():
+        is_test, has_app = test_db(name, found)
+        if is_test:
+            yield offer("Local MySQL databases", name, size, "gone",
+                        lambda fresh=False, n=name: (busy(n), ""), lambda n=name: drop(n), safe=has_app,
+                        note="tests recreate it" if has_app else
+                             "the name looks like a test database; check that it is not a real one")
+
+
+def worktrees():
+    seen = set()
+    for git in tree()["gits"]:
+        if not git.is_dir():
+            continue
+        repo = git.parent
+        for block in run("git", "-C", repo, "worktree", "list", "--porcelain").stdout.split("\n\n"):
+            lines = block.strip().splitlines()
+            if not lines or not lines[0].startswith("worktree "):
+                continue
+            path = Path(lines[0][9:])
+            real = os.path.realpath(path)
+            if real == os.path.realpath(repo) or not path.is_dir() or real in seen:
+                continue
+            seen.add(real)
+            kept = any(line.startswith("locked") for line in lines)
+            yield offer("Git worktrees", str(path), size_of(path), "trash",
+                        lambda fresh=False, p=path, k=kept: (
+                            ("locked with git worktree lock", "") if k else folder_state(p, fresh)),
+                        lambda r=repo, p=path: remove_worktree(r, p),
+                        note="its branch stays in the main project")
+
+
+def snapshots():
+    dates = re.findall(r"TimeMachine\.([\d-]+)\.local", run("tmutil", "listlocalsnapshots", "/").stdout)
+    if not dates:
+        return
+
+    def state(fresh=False):
+        status = run("tmutil", "status")
+        if status.returncode:
+            return "cannot check whether a backup is running", ""
+        return ("a Time Machine backup is running" if "Running = 1" in status.stdout else None), ""
+
+    def delete():
+        for date in dates:
+            check("tmutil", "deletelocalsnapshots", date)
+            log(f"deleted local snapshot {date}")
+
+    yield offer("Time Machine local snapshots", f"{len(dates)} snapshots", None, "gone", state, delete,
+                note="frees the space of files that were already deleted")
+
+
+# snapshots stay last so they are removed last and release everything removed before them
+FINDERS = {caches: "caches and logs", outputs: "chats and generated files", temp_folders: "temporary copies",
+           build_folders: "dependencies and build output", project_copies: "copies of the same project",
+           other_tools: "other AI tools", simulators: "simulators", runtimes: "simulator runtimes",
+           emulators: "Android emulators", databases: "databases", worktrees: "git worktrees",
+           snapshots: "snapshots"}
+
+
+# --- front ends ---------------------------------------------------------------
+
+def parse_selection(text, items):
+    """'1,3-5' or 'safe' -> sorted indexes of removable items. Raises ValueError on anything else."""
+    picked = set()
+    for part in text.replace(" ", "").split(","):
+        if not part:
+            continue
+        if part == "safe":
+            picked.update(i for i, x in enumerate(items) if x["safe"] and x["delete"])
+            continue
+        match = re.fullmatch(r"(\d+)(?:-(\d+))?", part)
+        if not match:
+            raise ValueError(f"don't understand {part!r}")
+        first, last = int(match[1]), int(match[2] or match[1])
+        if not 1 <= first <= last <= len(items):
+            raise ValueError(f"no such number: {part}")
+        picked.update(i for i in range(first - 1, last) if items[i]["delete"])
+    return sorted(picked)
+
+
+def free_space():
+    return human(shutil.disk_usage(HOME).free)
+
+
+def unread_folders():
+    """What the walk could not read, said once. Links inside those folders are not seen."""
+    try:
+        unread = tree()["unread"]
+    except RuntimeError as error:
+        return [str(error)]
+    if not unread:
+        return []
+    return [f"Could not read {len(unread)} places, so links inside them are not seen. First: {unread[0]}"]
+
+
+def app():
+    """Protocol for the window app: one JSON line per message, picks come back on stdin."""
+    def send(**message):
+        print(json.dumps(message), flush=True)
+
+    def disk():
+        usage = shutil.disk_usage(HOME)
+        return dict(free=usage.free, total=usage.total)
+
+    items = []
+    send(folders=[str(f) for f in saved_folders()], saved=settings_file().exists(), disk=disk(),
+         log=str(HOME / "Library/Logs/sawdust.log"),
+         groups=[dict(title=title, blurb=blurb) for title, blurb in GROUPS.items()])
+    for step, (finder, label) in enumerate(FINDERS.items(), 1):
+        send(status=f"Step {step} of {len(FINDERS)}: looking at {label}", step=step, steps=len(FINDERS))
+        try:
+            found = sorted(finder(), key=lambda x: -(x["size"] or 0))
+        except Exception as error:
+            send(problem=f"Could not look at {label}: {error}")
+            continue
+        for x in found:
+            path = x["name"] if os.path.isabs(x["name"]) and os.path.exists(x["name"]) else None
+            send(item=dict(id=len(items), group=x["group"], name=short(x["name"]), path=path, size=x["size"],
+                           text=human(x["size"]), note=x["note"], caution=x["caution"], reason=x["reason"],
+                           fix=hint(x["reason"]), safe=x["safe"], how=x["delete"].how if x["delete"] else ""))
+            items.append(x)
+    for line in unread_folders():
+        send(problem=line)
+    send(ready=True, disk=disk())
+    for line in sys.stdin:
+        refresh_if_stale()
+        for i in sorted(set(json.loads(line))):  # snapshots have the highest ids, so they go last
+            if not (0 <= i < len(items) and items[i]["delete"]):
+                continue
+            try:
+                items[i]["delete"]()
+                send(done=i)
+            except Exception as error:
+                send(problem=f"{short(items[i]['name'])}: {error}")
+        send(ready=True, deleted=True, disk=disk())
+
+
+def main():
+    if not settings_file().exists() and sys.stdin.isatty():
+        found = ", ".join(map(str, saved_folders())) or "none found"
+        answer = input(f"Where are your projects? Comma separated, Enter = {found}: ")
+        if answer.strip():
+            save_folders([f.strip() for f in answer.split(",") if f.strip()])
+    print(f"Project folders: {', '.join(map(str, saved_folders())) or 'none'}  (change with --set-folders)")
+    print(f"Free now: {free_space()}. Scanning (a few minutes)...")
+    items = []
+    for finder in FINDERS:
+        try:
+            found = sorted(finder(), key=lambda x: -(x["size"] or 0))
+        except Exception as error:  # one broken finder must not hide the rest
+            print(f"  ({finder.__name__} skipped: {error})", file=sys.stderr)
+            continue
+        if not found:
+            continue
+        total = None if all(x["size"] is None for x in found) else sum(x["size"] or 0 for x in found)
+        print(f"\n{found[0]['group']}  ({human(total)})")
+        for x in found:
+            items.append(x)
+            number = f"{len(items):>3}" if x["delete"] else "  -"
+            how = {"trash": "to Trash", "gone": "for good"}.get(getattr(x["delete"], "how", ""), "")
+            detail = "; ".join(filter(None, [f"kept: {x['reason']}" if x["reason"] else how, x["note"]]))
+            print(f"{number}{'*' if x['safe'] else ' '} {human(x['size']):>8}  {short(x['name'])}  ({detail})")
+            if x["caution"]:
+                print(f"               ! {x['caution']}")
+
+    for line in unread_folders():
+        print(f"\nNote: {line}")
+    if "--list" in sys.argv or not sys.stdin.isatty():
+        return
+    print("\n* = safe: comes back by itself. '-' rows are kept. '!' lines say what else is affected.")
+    try:
+        chosen = parse_selection(input("Remove which? (e.g. 1,4-6 or safe; Enter = nothing): "), items)
+        if not chosen:
+            return print("Nothing removed.")
+        for i in chosen:
+            x = items[i]
+            print(f"  {i + 1:>3} {'FOR GOOD' if x['delete'].how == 'gone' else 'to Trash'}  {short(x['name'])}"
+                  + (f"\n        ! {x['caution']}" if x["caution"] else ""))
+        gone = sum(1 for i in chosen if items[i]["delete"].how == "gone")
+        if input(f"{len(chosen)} items, {gone} of them deleted for good. Type delete to go ahead: ") != "delete":
+            return print("Nothing removed.")
+    except ValueError as error:
+        return print(f"Nothing removed: {error}")
+    except (EOFError, KeyboardInterrupt):
+        return print("\nNothing removed.")
+    refresh_if_stale()
+    for i in chosen:
+        try:
+            items[i]["delete"]()
+            print(f"done    {short(items[i]['name'])}")
+        except Exception as error:
+            print(f"SKIPPED {short(items[i]['name'])}: {error}")
+    print(f"Free now: {free_space()}. What was removed is listed in ~/Library/Logs/sawdust.log.")
+    print("Items in the Trash free nothing until you empty it, and local snapshots hold on to deleted files.")
+
+
+# --- self-test ----------------------------------------------------------------
+
+def selftest():
+    global HOME, TEMP, trash
+    saved = HOME, TEMP, trash, dict(MIN)
+    with tempfile.TemporaryDirectory() as temp:
+        temp = Path(temp).resolve()
+        HOME, TEMP = temp / "home", temp / "tmp"
+        # nothing a test removes may land in the real Trash
+        trash = lambda *paths, bin_dir=None: saved[2](*paths, bin_dir=bin_dir or temp / "bin")
+        try:
+            run_selftest(temp)
+        finally:
+            HOME, TEMP, trash = saved[:3]
+            MIN.update(saved[3])
+            _index.clear()
+    protocol_selftest()
+    print("selftest ok")
+
+
+def protocol_selftest():
+    """The app protocol end to end on a throwaway home. Only the planted cache row is ever picked."""
+    with tempfile.TemporaryDirectory() as temp:
+        home, tmp = Path(temp) / "home", Path(temp) / "tmp"
+        junk = home / ".codex/cache/junk"
+        junk.parent.mkdir(parents=True)
+        tmp.mkdir()
+        junk.write_text("x" * 5000)
+        old = time.time() - 3 * 3600
+        for path in (junk, junk.parent, junk.parent.parent):
+            os.utime(path, (old, old))
+        task = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--app"], text=True,
+                                env=dict(os.environ, HOME=str(home), SAWDUST_TEMP=str(tmp)),
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+        def until_ready():
+            messages = []
+            for line in task.stdout:
+                messages.append(json.loads(line))
+                if "ready" in messages[-1]:
+                    break
+            return messages
+
+        first = until_ready()
+        rows = [m["item"] for m in first if "item" in m]
+        assert first[0]["saved"] is False and "groups" in first[0] and not [m for m in first if "problem" in m]
+        target = [r for r in rows if r["name"] == "~/.codex/cache"]
+        assert len(target) == 1 and target[0]["how"] == "gone" and target[0]["safe"], target
+        assert all(r["how"] in ("trash", "gone") or r["reason"] for r in rows)  # every locked row says why
+        task.stdin.write(json.dumps([target[0]["id"], 99999]) + "\n")
+        task.stdin.flush()
+        replies = until_ready()
+        task.stdin.close()
+        task.wait(60)
+        assert {"done": target[0]["id"]} in replies and replies[-1].get("deleted") is True, replies
+        assert not junk.exists() and junk.parent.exists()
+        assert "emptied" in (home / "Library/Logs/sawdust.log").read_text()
+
+
+def run_selftest(temp):
+    projects, codex, bin_dir = HOME / "Projects", HOME / "Documents/Codex", temp / "bin"
+    for folder in (projects, codex, TEMP, bin_dir, HOME / ".codex/tmp"):
+        folder.mkdir(parents=True)
+
+    def git(*args):
+        return check("git", "-c", "user.email=t@example.test", "-c", "user.name=t", "-c", "commit.gpgsign=false",
+                     "-c", "init.defaultBranch=main", *args)
+
+    def age(*folders):
+        """Make everything look untouched for three hours, and forget the last walk of the disk."""
+        old = time.time() - 3 * 3600
+        for folder in folders:
+            for root, dirs, files in os.walk(folder):
+                for name in [root] + [os.path.join(root, n) for n in dirs + files]:
+                    os.utime(name, (old, old), follow_symlinks=False)
+        _index.clear()
+
+    def raises(function, *args):
+        try:
+            function(*args)
+        except (RuntimeError, ValueError) as error:
+            return str(error)
+        raise AssertionError(f"{function.__name__} did not refuse")
+
+    # names: what counts as a test database, and when it is starred
+    names = {"app", "app_testing", "app_test_3", "other_test", "ab_test_results", "contesting", "latest_news"}
+    assert test_db("app_testing", names) == (True, True) and test_db("app_test_3", names) == (True, True)
+    assert test_db("other_test", names) == (True, False) and test_db("ab_test_results", names) == (True, False)
+    assert test_db("contesting", names) == test_db("latest_news", names) == test_db("mysql", names) == (False, False)
+    assert test_db("product_reviews", names) == (False, False)  # scratch-looking names are never offered
+
+    # rows: locked rows cannot be picked, and a delete step re-asks its reason
+    step = action("gone", lambda: None, lambda: None)
+    rows = [item("Caches and logs", "a", 1, step, safe=True), item("Caches and logs", "b", 1),
+            item("Caches and logs", "c", 1, step)]
+    assert parse_selection("1-3", rows) == [0, 2] and parse_selection("safe", rows) == [0]
+    assert parse_selection("", rows) == [] and rows[1]["reason"] == "never deleted by this app"
+    for bad in ("4", "0", "3-1", "all", "-1"):
+        raises(parse_selection, bad, rows)
+    done = []
+    assert "left alone: busy" in raises(action("trash", lambda: "busy", lambda: done.append(1)))
+    action("trash", lambda: None, lambda: done.append(1))()
+    assert done == [1] and step.how == "gone"
+
+    def broken(fresh):
+        raise RuntimeError("no lsof")
+    row = offer("Caches and logs", "x", 1, "gone", broken, lambda: done.append(2))
+    assert row["delete"] is None and row["reason"].startswith("cannot check it")  # a failed check locks
+    row = offer("Caches and logs", "x", 1, "gone", lambda fresh: (None, "careful"), lambda: done.append(3))
+    assert row["caution"] == "careful" and row["delete"].how == "gone"
+    assert hint("uncommitted work in a/b") == HINTS[4][1] and hint("it is running") == HINTS[17][1]
+
+    # emptying a cache removes links without following them
+    outside = temp / "outside"
+    (outside / "sub").mkdir(parents=True)
+    (outside / "precious").write_text("x")
+    cache = temp / "cache"
+    (cache / "deep").mkdir(parents=True)
+    (cache / "link").symlink_to(outside)
+    (cache / "deep/link").symlink_to(outside)
+    empty_folder(cache)
+    assert list(cache.iterdir()) == [] and (outside / "precious").exists()
+    cache.rmdir()
+    cache.symlink_to(outside)
+    assert "link" in raises(empty_folder, cache) and "link" in raises(trash, cache)
+    assert "already gone" in raises(trash, temp / "nope")
+    assert (HOME / "Library/Logs/sawdust.log").read_text().count("emptied") == 1
+
+    # a project with ignored files of every kind
+    app_repo = projects / "app"
+    git("init", "-q", app_repo)
+    (app_repo / ".gitignore").write_text("build/\nnode_modules/\nvendor/\n.env\n*.keystore\nnotes/\n")
+    (app_repo / "package.json").write_text("{}")
+    for name in ("build", "node_modules", "vendor"):
+        (app_repo / name).mkdir()
+        (app_repo / name / "f").write_text("x")
+    git("-C", app_repo, "add", ".gitignore", "package.json")
+    git("-C", app_repo, "commit", "-q", "-m", "one")
+    git("init", "-q", "--bare", temp / "hub.git")
+    git("-C", app_repo, "remote", "add", "origin", temp / "hub.git")
+    assert unpushed(app_repo) == "unpushed commits"  # nothing is on a remote yet
+    git("-C", app_repo, "push", "-q", "-u", "origin", "main")
+    assert unpushed(app_repo) is None
+    assert rebuildable(app_repo / "build") and rebuildable(app_repo / "node_modules")
+    assert not rebuildable(app_repo / "vendor")  # no composer.json
+    assert not rebuildable(temp / "outside" / "sub")  # not in a git project
+    assert in_use(app_repo) == "changed in the last 2 hours"
+    assert project_busy(app_repo / "node_modules") == "its project changed in the last 2 hours"
+    age(app_repo)
+    assert in_use(app_repo) is None and project_busy(app_repo / "node_modules") is None
+    with open(app_repo / "package.json"):
+        assert in_use(app_repo, fresh=True) == "in use right now"
+        assert project_busy(app_repo / "node_modules", fresh=True) == "its project is open in a running program"
+    assert build_state(app_repo / "node_modules", fresh=True) == (None, "")
+    git("-C", app_repo, "add", "-f", "build/f")
+    assert not rebuildable(app_repo / "build") and build_state(app_repo / "build")[0].startswith("git tracks it")
+    git("-C", app_repo, "commit", "-q", "-m", "two")
+    git("-C", app_repo, "push", "-q")
+
+    # unsaved work: untracked files count even when git is told to hide them
+    assert keep_reason(app_repo) is None
+    (app_repo / "new.txt").write_text("x")
+    git("-C", app_repo, "config", "status.showUntrackedFiles", "no")
+    assert keep_reason(app_repo) == "uncommitted work"
+    (app_repo / "new.txt").unlink()
+    assert keep_reason(temp) == "git cannot read it"
+
+    # a worktree: clean, then with ignored files that exist nowhere else
+    wt = projects / "app-wt"
+    git("-C", app_repo, "worktree", "add", "-q", wt, "-b", "side")
+    age(projects)
+    assert folder_state(wt) == (None, "")
+    (wt / "node_modules").mkdir()
+    (wt / "node_modules/f").write_text("can be made again")
+    (wt / ".env").write_text("A=1")
+    (wt / "notes").mkdir()
+    (wt / "notes/todo.md").write_text("mine")
+    age(projects)
+    reason, caution = folder_state(wt)
+    assert reason is None and ".env" in caution and "notes/todo.md" in caution and "node_modules" not in caution
+    (app_repo / ".env").write_text("A=1")
+    (app_repo / "notes").mkdir()
+    (app_repo / "notes/todo.md").write_text("mine")
+    age(projects)
+    assert folder_state(wt) == (None, "")  # the main checkout has the same files
+    (wt / "release.keystore").write_text("secret")
+    age(projects)
+    assert folder_state(wt)[0] == "holds keys or data found nowhere else: release.keystore"
+    assert hint(folder_state(wt)[0]) == HINTS[9][1]
+    (app_repo / "release.keystore").write_text("secret")
+    age(projects)
+    assert folder_state(wt) == (None, "")
+    (wt / "release.keystore").write_text("other secret")
+    age(projects)
+    assert folder_state(wt)[0].startswith("holds keys or data")  # same name, different content
+    (wt / "release.keystore").unlink()
+    (wt / "new.txt").write_text("work")
+    age(projects)
+    assert folder_state(wt)[0] == "uncommitted work"
+    (wt / "new.txt").unlink()
+    git("-C", wt, "checkout", "-q", "--detach")
+    git("-C", wt, "commit", "-q", "--allow-empty", "-m", "loose")
+    age(projects)
+    assert folder_state(wt)[0] == "commits on no branch"
+    git("-C", wt, "checkout", "-q", "side")
+
+    # removing the main clone would break the worktree built on it
+    age(projects)
+    assert folder_state(app_repo)[0] == f"the checkout at {short(wt)} is built on it"
+    assert folder_state(projects)[0] is None or "built on it" not in folder_state(projects)[0]  # both go together
+
+    # removing one worktree leaves the project's other missing worktrees alone, and keeps the branch
+    gone_wt = projects / "app-gone"
+    git("-C", app_repo, "worktree", "add", "-q", gone_wt, "-b", "gone")
+    shutil.rmtree(gone_wt)
+    remove_worktree(app_repo, wt, bin_dir=bin_dir)
+    listed = run("git", "-C", app_repo, "worktree", "list").stdout
+    assert "app-wt" not in listed and "app-gone" in listed and not wt.exists()
+    assert git("-C", app_repo, "branch", "--list", "side").strip()
+    git("-C", app_repo, "worktree", "prune")
+
+    # a clone in a chat folder: unpushed commits, stashes, and files only it has
+    chat = codex / "2026-01-01/chat"
+    clone = chat / "clone"
+    git("clone", "-q", app_repo, clone)
+    age(projects, codex)
+    assert folder_state(chat) == (None, "")
+    (clone / "release.keystore").write_text("made here")
+    age(projects, codex)
+    assert folder_state(chat)[0] == "holds keys or data found nowhere else in clone: release.keystore"
+    second = chat / "second"
+    git("clone", "-q", app_repo, second)
+    (second / "release.keystore").write_text("made here")
+    age(projects, codex)
+    assert folder_state(chat)[0].startswith("holds keys or data")  # a copy inside the same folder goes too
+    assert folder_state(clone) == (None, "")  # alone, the other copy stays behind
+    shutil.rmtree(second)
+    (clone / "release.keystore").unlink()
+    tmp_copy = TEMP / "scratch/app"
+    git("clone", "-q", app_repo, tmp_copy)
+    (tmp_copy / "only.keystore").write_text("k")
+    (clone / "only.keystore").write_text("k")
+    age(projects, codex, TEMP)
+    assert folder_state(chat)[0].startswith("holds keys or data")  # a copy in a temp folder does not count
+    (clone / "only.keystore").unlink()
+    git("-C", clone, "commit", "-q", "--allow-empty", "-m", "local only")
+    age(projects, codex, TEMP)
+    assert folder_state(chat)[0] == "unpushed commits in clone"
+    git("-C", clone, "reset", "-q", "--hard", "origin/main")
+    (clone / "package.json").write_text("{ }")
+    git("-C", clone, "stash", "-q")
+    age(projects, codex, TEMP)
+    assert folder_state(chat)[0] == "stashed work in clone"
+    git("-C", clone, "stash", "drop", "-q")
+
+    # copies: the last one outside a temp folder always stays
+    age(projects, codex, TEMP)
+    assert copy_state(app_repo, [tmp_copy])[0] == "the only copy outside temporary folders"
+    assert copy_state(clone, [app_repo, tmp_copy]) == (None, "")
+    assert sorted(max(clones()[0].values(), key=len)) == sorted([clone, app_repo, tmp_copy])
+
+    # a clone that lends its git data to another must stay
+    lender, borrower = projects / "lender", projects / "borrower"
+    git("clone", "-q", app_repo, lender)
+    git("clone", "-q", "--shared", lender, borrower)
+    age(projects, codex, TEMP)
+    assert folder_state(lender)[0] == f"git data here is used by {short(borrower)}"
+    assert dependents(lender, projects) is None  # both inside what goes
+
+    # links: a project that leans on a folder, and a leftover that does
+    user = projects / "user"
+    (user / "sub").mkdir(parents=True)
+    (user / "node_modules").symlink_to(app_repo / "node_modules")
+    (chat / "linked").symlink_to(app_repo / "node_modules")
+    (app_repo / "node_modules/self").symlink_to(app_repo / "node_modules/f")
+    sites = HOME / "Library/Application Support/Herd/config/valet/Sites"
+    sites.mkdir(parents=True)
+    (sites / "demo").symlink_to(clone)
+    age(projects, codex, TEMP)
+    found = dict(links_into(app_repo / "node_modules"))
+    assert found == {str(user / "node_modules"): True, str(chat / "linked"): False}
+    assert cache_state(app_repo / "node_modules")[0] == f"a project links into it: {short(user / 'node_modules')}"
+    assert "links into it and will stop working" in build_state(app_repo / "node_modules")[1]
+    assert "the Herd site demo is served from it" in folder_state(clone)[1]
+    (user / "node_modules").unlink()
+    age(projects, codex, TEMP)
+    reason, caution = cache_state(app_repo / "node_modules")
+    assert reason is None and "linked links into it" in caution  # only a leftover leans on it now
+
+    # the walk finds git folders, dependency folders and links, and skips live session scratchpads
+    (TEMP / "claude-501").mkdir()
+    (HOME / ".codex/tmp/job").mkdir()
+    age(projects, codex, TEMP, HOME / ".codex")
+    assert app_repo / ".git" in tree()["gits"] and app_repo / "node_modules" in tree()["deps"]
+    assert [d.name for d in temp_dirs()] == ["scratch", "job"]
+    assert leftover_area(chat) and leftover_area(TEMP / "scratch") and not leftover_area(projects / "user")
+
+    # old transcripts are listed again at delete time, and trashed as one folder that keeps their layout
+    logs = HOME / ".claude/projects"
+    (logs / "p/memory").mkdir(parents=True)
+    for name in ("p/old.jsonl", "p/new.jsonl", "p/memory/keep.jsonl"):
+        (logs / name).write_text("x")
+    long_ago = time.time() - (OLD_DAYS + 1) * 86400
+    os.utime(logs / "p/old.jsonl", (long_ago, long_ago))
+    os.utime(logs / "p/memory/keep.jsonl", (long_ago, long_ago))
+    assert old_transcripts(logs) == [logs / "p/old.jsonl"]
+    trash_keeping_paths(old_transcripts(logs), logs, bin_dir=bin_dir)
+    assert [p.parts[-2:] for p in bin_dir.rglob("*.jsonl")] == [("p", "old.jsonl")]
+    assert (logs / "p/new.jsonl").exists() and (logs / "p/memory/keep.jsonl").exists()
+
+    # an emulator counts as running only while its own lock is there
+    avd = HOME / ".android/avd/Phone.avd"
+    avd.mkdir(parents=True)
+    (avd / "multiinstance.lock").write_text("")
+    assert avd_reason(avd) is None
+    (avd / "hardware-qemu.ini.lock").mkdir()
+    assert avd_reason(avd) == "it is running"
+
+    # simulators, settings and stale indexes
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    assert sim_reason(None).startswith("cannot") and sim_reason(dict(state="Booted")) == "it is running"
+    assert sim_reason(dict(state="Shutdown", lastUsedAt=now)) == "used in the last 2 hours"
+    assert sim_reason(dict(state="Shutdown", lastUsedAt="2020-01-01T00:00:00Z")) is None
+    assert sim_reason(dict(state="Shutdown")) is None
+    assert saved_folders() == [projects]  # found without being told
+    (projects / "inner").mkdir()
+    save_folders([projects / "inner", projects, codex])
+    assert saved_folders() == [codex, projects]
+    raises_exit = False
+    try:
+        save_folders([temp / "missing"])
+    except SystemExit:
+        raises_exit = True
+    assert raises_exit
+    tree()
+    _index["tree"] = (time.time() - STALE_SECONDS - 1, _index["tree"][1])
+    refresh_if_stale()
+    assert "tree" not in _index
+
+    # every finder end to end: what it offers, what it locks, and the re-check at delete time
+    MIN.update(dict.fromkeys(MIN, 0))
+    git("-C", app_repo, "worktree", "add", "-q", projects / "app-locked", "-b", "locked")
+    git("-C", app_repo, "worktree", "lock", projects / "app-locked")
+    (HOME / ".cursor").mkdir()
+    (HOME / ".cursor/settings").write_text("x")
+    age(projects, codex, TEMP, HOME / ".codex", HOME / ".cursor", HOME / ".claude")
+    rows = {x["name"]: x for finder in (outputs, temp_folders, build_folders, project_copies, other_tools,
+                                        worktrees) for x in finder()}
+    assert rows[str(projects / "app-locked")]["reason"] == "locked with git worktree lock"
+    assert rows[str(app_repo)]["reason"].startswith("the checkout at")
+    assert rows[str(lender)]["reason"] == f"git data here is used by {short(borrower)}"
+    assert rows[str(TEMP / "scratch")]["reason"] == "holds keys or data found nowhere else in app: only.keystore"
+    assert rows[str(HOME / ".cursor")]["delete"].how == "trash"
+    assert rows[f"{logs}: recent transcripts, memory and tool output"]["reason"] == "never deleted by this app"
+    deps = rows[str(app_repo / "node_modules")]
+    assert deps["delete"].how == "trash" and "linked links into it" in deps["caution"]
+    chat_row = rows[str(chat)]
+    assert chat_row["delete"].how == "trash" and "the Herd site demo is served from it" in chat_row["caution"]
+    (clone / "unsaved.txt").write_text("written after the scan")
+    assert "left alone: uncommitted work in clone" in raises(chat_row["delete"])
+    assert chat.exists() and (clone / "unsaved.txt").exists()
+    (clone / "unsaved.txt").unlink()
+    age(codex)
+    chat_row["delete"]()
+    assert not chat.exists() and any(p.name.startswith("chat-") for p in bin_dir.iterdir())
+    deps["delete"]()
+    assert not (app_repo / "node_modules").exists() and (app_repo / "package.json").exists()
+
+    # a folder that cannot be read locks what holds it, and the walk reports it
+    secret = projects / "user/secret"
+    secret.mkdir()
+    secret.chmod(0)
+    try:
+        _index.clear()
+        assert tree()["unread"] and "Could not read 1 places" in unread_folders()[0]
+        row = offer("Temporary project copies", "x", 1, "trash", lambda fresh: folder_state(projects / "user", fresh),
+                    lambda: None)
+        assert row["delete"] is None and row["reason"].startswith("cannot check it")
+    finally:
+        secret.chmod(0o700)
+
+
+if __name__ == "__main__":
+    if "--set-folders" in sys.argv:
+        save_folders(sys.argv[sys.argv.index("--set-folders") + 1:])
+    else:
+        selftest() if "--selftest" in sys.argv else app() if "--app" in sys.argv else main()
