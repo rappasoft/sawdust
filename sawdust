@@ -11,7 +11,7 @@
 Every row is checked twice with the same rule: once to decide whether it may be ticked, and again right
 before it is removed. A check that cannot run locks the row; it never reads as "all clear".
 """
-import calendar, filecmp, fnmatch, glob, json, os, re, shutil, subprocess, sys, tempfile, time
+import calendar, filecmp, fnmatch, glob, json, os, re, shutil, signal, subprocess, sys, tempfile, time
 from pathlib import Path
 
 HOME = Path.home()
@@ -111,14 +111,40 @@ HINTS = [  # start of a lock reason: what the user can do about it
 
 # --- small helpers ------------------------------------------------------------
 
-def run(*cmd, timeout=900):
+STARTED_BY = os.getppid()  # the app or shell that started this scan
+
+
+def run(*cmd, timeout=900, finish=False):
+    """Run a command and wait for it in short steps, so a scan stops with whatever started it. A command can
+    sit for an hour while macOS waits for an answer about a folder, and would otherwise go on unseen after
+    the window is gone. `finish` is for commands that change something: those are never cut short."""
     # GIT_OPTIONAL_LOCKS=0: looking at a checkout must not write to it. Without it `git status` rewrites
     # .git/index, and the folder then looks as if something had just changed it
     try:
-        return subprocess.run([str(c) for c in cmd], capture_output=True, text=True, errors="replace",
-                              timeout=timeout, env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"))
-    except (OSError, subprocess.TimeoutExpired) as error:
+        child = subprocess.Popen([str(c) for c in cmd], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                 errors="replace", env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"))
+    except OSError as error:
         return subprocess.CompletedProcess(cmd, 1, "", str(error))
+    deadline = time.time() + timeout
+    try:
+        while True:
+            try:
+                out, errors = child.communicate(timeout=max(0.05, min(2, deadline - time.time())))
+                return subprocess.CompletedProcess(cmd, child.returncode, out, errors)
+            except subprocess.TimeoutExpired:
+                if os.getppid() != STARTED_BY and not finish:
+                    raise SystemExit("stopped: what started this scan is gone")
+                if time.time() >= deadline:
+                    return subprocess.CompletedProcess(cmd, 1, "", f"{cmd[0]} timed out after {timeout} seconds")
+    finally:
+        if finish and child.poll() is None:  # stopped from outside: it may still end, within its time
+            try:
+                child.communicate(timeout=max(0, deadline - time.time()))
+            except subprocess.TimeoutExpired:
+                pass
+        if child.poll() is None:
+            child.kill()
+            child.communicate()
 
 
 def ask(*cmd):
@@ -131,7 +157,7 @@ def ask(*cmd):
 
 def check(*cmd):
     """Run a command that changes something; raise if it did not work."""
-    result = run(*cmd)
+    result = run(*cmd, finish=True)
     if result.returncode:
         raise RuntimeError(result.stderr.strip() or "command failed")
     return result.stdout
@@ -297,7 +323,7 @@ def trash_keeping_paths(paths, root, bin_dir=None):
 def forget_worktree(repo, path):
     """Take a worktree whose folder is gone off its project's list."""
     # not `git worktree prune`: that would also drop every other missing worktree of this project
-    result = run("git", "-C", repo, "worktree", "remove", path)
+    result = run("git", "-C", repo, "worktree", "remove", path, finish=True)
     log(f"removed worktree entry {path}" if result.returncode == 0 else
         f"worktree entry {path} left for git to prune: {result.stderr.strip()[:120]}")
 
@@ -1777,6 +1803,24 @@ def run_selftest(temp):
     assert history() == []
     history_file().parent.unlink()
 
+    # a scan stops with whatever started it, and takes the command in flight with it. A command that
+    # changes something is allowed to end
+    began = time.time()
+    assert run("sleep", "0.2").returncode == 0 and run("no-such-command-here").returncode == 1
+    assert "timed out" in run("sleep", "31.71", timeout=1).stderr and time.time() - began < 10
+    started_by = STARTED_BY
+    globals()["STARTED_BY"] = -1  # as if the app had quit
+    try:
+        try:
+            run("sleep", "31.72")
+            raise AssertionError("the scan went on without what started it")
+        except SystemExit:
+            pass
+        assert run("sleep", "2.5", finish=True).returncode == 0
+    finally:
+        globals()["STARTED_BY"] = started_by
+    assert run("pgrep", "-f", "sleep 31.7").returncode == 1  # no command was left running
+
     # a size that timed out marks the scan as partial, so no change or warning is worked out from it
     real_run = run
     globals()["run"] = lambda *cmd, **options: subprocess.CompletedProcess(cmd, 1, "", "Command 'du' timed out")
@@ -1840,6 +1884,7 @@ if __name__ == "__main__":
     if "--set-folders" in sys.argv:
         save_folders(sys.argv[sys.argv.index("--set-folders") + 1:])
     else:
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))  # so a stopped scan stops its command too
         modes = {"--selftest": selftest, "--app": app, "--summary": summary_scan,
                  "--status": lambda: print(json.dumps(status()))}
         next((run_mode for flag, run_mode in modes.items() if flag in sys.argv), main)()
