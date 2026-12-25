@@ -131,6 +131,9 @@ The scanner is one Python file with no dependencies.
 `--list` only looks. Without it, Sawdust lists what it found and asks which numbers to remove; you type
 `delete` to go ahead.
 
+A scan ends when the terminal or app that started it goes away, so one started in the background does not
+outlive its shell.
+
 ```bash
 ./sawdust --summary
 ```
