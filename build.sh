@@ -1,13 +1,16 @@
 #!/bin/sh
-# Builds Sawdust.app next to this script. Needs the Xcode command line tools.
+# Builds Sawdust.app next to this script, or into OUT (OUT=/Applications installs it). Needs the Xcode
+# command line tools.
 set -eu
 cd "$(dirname "$0")"
 name="Sawdust"
 bundle_id="${BUNDLE_ID:-local.sawdust}"
-app="$name.app/Contents"
-rm -rf "$name.app"
+out="${OUT:-.}"  # where the app is put; tests build somewhere else
+app="$out/$name.app/Contents"
+rm -rf "$out/$name.app"
 mkdir -p "$app/MacOS" "$app/Resources"
-xcrun swiftc -O -parse-as-library App.swift -o "$app/MacOS/$name"
+# built for macOS 14, so nothing newer slips in unnoticed
+xcrun swiftc -O -parse-as-library -target "$(uname -m)-apple-macosx14.0" App.swift -o "$app/MacOS/$name"
 cp sawdust AppIcon.icns "$app/Resources/"
 cat > "$app/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -22,5 +25,6 @@ cat > "$app/Info.plist" <<PLIST
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
 </dict></plist>
 PLIST
-codesign --force --sign - "$name.app"
-echo "built $PWD/$name.app"
+# ad hoc by default; set SIGN_IDENTITY to sign with one of your own identities instead
+codesign --force --sign "${SIGN_IDENTITY:--}" "$out/$name.app"
+echo "built $out/$name.app"

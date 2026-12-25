@@ -2,7 +2,7 @@
 <h1 align="center">Sawdust</h1>
 <p align="center">Sweep up what AI coding tools leave on your Mac.</p>
 
-![The overview: free space, what can be removed, what is locked, and a bar per category](docs/overview.jpg)
+![The overview: free space, what can be removed with a button to review it, what is locked, the daily scan switch, and a bar per category](docs/overview.jpg)
 
 AI coding tools build things for you and leave a lot behind: copies of your projects, simulators, dependency
 folders, test databases, caches and chat files. It adds up to tens or hundreds of gigabytes, spread over
@@ -45,10 +45,14 @@ Nothing is removed until you tick it and confirm. A row is **locked**, with the 
 - another checkout is built on it, or it would be deleted for good while a project still links into it
 
 A row gets a **warning** when removing it affects something else, for example a `node_modules` folder that
-another copy links to, or files that exist only in that copy.
+another copy links to, or files that exist only in that copy. Folders of other AI tools, databases that only
+their name marks as test copies, and local snapshots always carry one.
 
 Every rule is checked twice: once to decide whether you may tick the row, and again right before it is
 removed. A check that cannot run locks the row.
+
+**Review and Remove** on the overview ticks every leftover that has no warning and opens the review. Rows
+with a warning and copies of your own projects are left for you to tick.
 
 ![The review before anything is removed: what is deleted for good, what goes to the Trash](docs/review.jpg)
 
@@ -56,6 +60,25 @@ Before anything happens you see every item by name, split into what is deleted f
 the Trash. Items deleted for good need a separate tick, and pressing Return cancels.
 
 Everything removed is written to `~/Library/Logs/sawdust.log`, with where it went.
+
+## Daily scan
+
+Turn on **Scan every day** in the window and Sawdust stays in the menu bar, with a login item so it is there
+after you log in. Once a day it looks again and shows how much it found. It speaks up when leftovers have
+piled up since you last saw the number, or when the disk is nearly full. A nearly full disk is mentioned at
+most once a week.
+
+The daily scan only looks. It removes nothing: you still open the window, tick and confirm. It is off until
+you turn it on, and turning it off removes the login item.
+
+The number it shows counts each folder once and leaves out your real projects and anything Sawdust never
+removes. The window shows the same number at the top.
+
+This part is new. The scan, the history and the wording are covered by `--selftest`. Starting in the
+background from a login item, reopening the window and one full daily scan were run on a test build. On
+the Mac this was built on, a menu bar manager was running, and macOS only gave the item a place in the menu
+bar once Sawdust ran from `/Applications`. The item's menu, a real login and the notification are still
+untested.
 
 ## Install
 
@@ -72,18 +95,21 @@ git clone https://github.com/rappasoft/sawdust.git
 ```
 
 ```bash
-cd sawdust && ./build.sh
+cd sawdust && OUT=/Applications ./build.sh
 ```
 
 ```bash
-open Sawdust.app
+open /Applications/Sawdust.app
 ```
+
+`OUT=/Applications` builds the app into your Applications folder; plain `./build.sh` builds it next to the
+script. Run it from Applications if you use the daily scan: see Limits.
 
 On first launch it asks where your projects are. macOS may also ask whether Sawdust can read some folders;
 without that it cannot see what is in them.
 
-Built and tested on one Mac running macOS 27.2 with Xcode 27.3. The app declares macOS 14 as its minimum,
-but earlier versions have not been tested.
+Built and tested on one Mac running macOS 27.2 with Xcode 27.3. It is compiled for macOS 14 and later, but
+has not been run on anything earlier than that Mac's version.
 
 ## Command line
 
@@ -104,10 +130,17 @@ The scanner is one Python file with no dependencies.
 `--list` only looks. Without it, Sawdust lists what it found and asks which numbers to remove; you type
 `delete` to go ahead.
 
+```bash
+./sawdust --summary
+```
+
+`--summary` is what the daily scan runs: one scan, printed as numbers in JSON, with nothing removed.
+`--status` prints the last numbers without scanning.
+
 ## How it is put together
 
 - `sawdust`: the scanner and every rule, in Python. The app runs this file and talks to it in JSON lines.
-- `App.swift`: the window, in SwiftUI.
+- `App.swift`: the window and the menu bar item, in SwiftUI and AppKit.
 - `icon.swift` and `make-icon.sh`: draw the icon in code.
 - `build.sh`: builds `Sawdust.app`.
 
@@ -122,7 +155,13 @@ Run the rules against throwaway folders and git projects in a temporary director
 - It knows the tools listed above. Leftovers of other tools are not found.
 - It only sees links inside the folders it looks at, so tell it where all your projects are. Folders it
   could not read are listed under Problems.
-- Sizes can overlap between categories, and the size of local snapshots is unknown until they are removed.
+- Category sizes can overlap; the totals at the top count each folder once. "Selected" adds up the rows
+  you ticked as listed, so a folder ticked together with something inside it counts twice. The line shown
+  after a removal counts each folder once. The size of local snapshots is unknown until they are removed.
+- The daily scan runs while Sawdust is in the menu bar. If you quit it there, it starts again at the next
+  login.
+- A menu bar manager can hide the menu bar item when Sawdust runs from a folder other than `/Applications`.
+  This was seen with one manager: the same app got its place in the menu bar once it ran from there.
 - Deleting simulators, databases and snapshots cannot be undone. The Trash can.
 
 ## Contributing

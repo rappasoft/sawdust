@@ -4,6 +4,8 @@
   sawdust                       scan, then ask what to remove
   sawdust --list                scan only
   sawdust --set-folders DIR...  save where your projects live
+  sawdust --summary             scan and print the numbers only; it removes nothing (the daily scan)
+  sawdust --status              print the last numbers and whether a scan is due, without scanning
   sawdust --selftest            check the safety rules on throwaway data
 
 Every row is checked twice with the same rule: once to decide whether it may be ticked, and again right
@@ -18,6 +20,12 @@ OLD_DAYS = 30           # transcripts older than this are offered
 RECENT_MINUTES = 120    # anything written to more recently counts as in use
 STALE_SECONDS = 600     # a delete that starts this long after the scan walks the disk again first
 MIN = dict(part=500e6, temp=100e6, build=50e6, copy=50e6, tool=10e6)  # smaller things are not worth a row
+DAY = 86400
+NOTICE_GROWTH = 5e9     # warn when this much more has piled up than when the user last saw the number
+LOW_DISK = 0.10         # or when less than this share of the disk is free
+LOW_DISK_EVERY = 7      # days between two warnings about a nearly full disk
+HISTORY_KEEP = 400      # scans remembered
+COPIES = "Same project in several places"  # lists real projects, so it stays out of the leftover total
 COMMON_FOLDERS = ["Developer", "Projects", "Code", "Sites", "src", "dev", "workspace", "Documents/GitHub",
                   "Documents/Projects", "Documents/Programming"]
 REBUILDABLE = ["node_modules", "Pods", "vendor", "build", "DerivedData", ".gradle", ".next", "target"]
@@ -129,13 +137,25 @@ def check(*cmd):
     return result.stdout
 
 
+_partial = []  # why the scan now running may have missed something
+
+
+def denied(errors):
+    """The lines of a command's error output that say something could not be read."""
+    return [line.strip() for line in errors.splitlines() if "denied" in line or "not permitted" in line]
+
+
 def size_of(*paths):
-    """Bytes on disk."""
+    """Bytes on disk. A folder that could not be read is noted, because its size is then too low."""
     paths = [str(p) for p in paths]
     total = 0
     for start in range(0, len(paths), 500):
-        out = run("du", "-skx", *paths[start:start + 500]).stdout
-        total += sum(int(line.split("\t")[0]) for line in out.splitlines() if line.split("\t")[0].isdigit()) * 1024
+        result = run("du", "-skx", *paths[start:start + 500])
+        total += sum(int(line.split("\t")[0]) for line in result.stdout.splitlines()
+                     if line.split("\t")[0].isdigit()) * 1024
+        unread = denied(result.stderr) or [line for line in [result.stderr.strip()] if "timed out" in line]
+        if unread:
+            _partial.append(f"Could not measure all of {paths[start]}: {unread[0][:120]}")
     return total
 
 
@@ -190,13 +210,15 @@ def hint(reason):
 
 # --- rows and delete steps ----------------------------------------------------
 
-def item(group, name, size, delete=None, safe=False, note="", caution="", reason=""):
-    """One row. Without `delete` it is shown but cannot be removed, and `reason` says why."""
+def item(group, name, size, delete=None, safe=False, note="", caution="", reason="", leftover=False, tidy=None):
+    """One row. Without `delete` it is shown but cannot be removed, and `reason` says why. `leftover` is
+    False for rows that are only listed so the user can see where the space is. `tidy` is what is left to
+    do for this row when its folder went away through another row."""
     assert group in GROUPS, group
     if not delete and not reason:
         reason = "never deleted by this app"
     return dict(group=group, name=name, size=size, delete=delete, safe=bool(safe and delete), note=note,
-                caution=caution, reason=reason)
+                caution=caution, reason=reason, leftover=leftover, tidy=tidy)
 
 
 def action(how, reason, do):
@@ -213,7 +235,7 @@ def action(how, reason, do):
     return delete
 
 
-def offer(group, name, size, how, state, do, safe=False, note=""):
+def offer(group, name, size, how, state, do, safe=False, note="", tidy=None):
     """A row that may be removed. `state(fresh)` returns (why it must stay, what else goes with it); the
     same function decides now and again at delete time."""
     def reason(fresh):
@@ -223,8 +245,9 @@ def offer(group, name, size, how, state, do, safe=False, note=""):
             return f"cannot check it ({error})", ""
     why, caution = reason(False)
     if why:
-        return item(group, name, size, reason=why)
-    return item(group, name, size, action(how, lambda: reason(True)[0], do), safe, note, caution)
+        return item(group, name, size, reason=why, leftover=True, tidy=tidy)
+    return item(group, name, size, action(how, lambda: reason(True)[0], do), safe, note, caution, leftover=True,
+                tidy=tidy)
 
 
 # --- ways of removing ---------------------------------------------------------
@@ -271,12 +294,17 @@ def trash_keeping_paths(paths, root, bin_dir=None):
         trash(stage, bin_dir=bin_dir)
 
 
-def remove_worktree(repo, path, bin_dir=None):
-    trash(path, bin_dir=bin_dir)
+def forget_worktree(repo, path):
+    """Take a worktree whose folder is gone off its project's list."""
     # not `git worktree prune`: that would also drop every other missing worktree of this project
     result = run("git", "-C", repo, "worktree", "remove", path)
     log(f"removed worktree entry {path}" if result.returncode == 0 else
         f"worktree entry {path} left for git to prune: {result.stderr.strip()[:120]}")
+
+
+def remove_worktree(repo, path, bin_dir=None):
+    trash(path, bin_dir=bin_dir)
+    forget_worktree(repo, path)
 
 
 # --- where to look ------------------------------------------------------------
@@ -367,7 +395,7 @@ def tree():
                    timeout=3600)
         if walk.returncode and not walk.stdout:
             raise RuntimeError(f"could not walk the project folders: {walk.stderr.strip()[:160]}")
-        found["unread"] = [line.strip() for line in walk.stderr.splitlines() if line.strip()]
+        found["unread"] = denied(walk.stderr)
         links = []
         for path in filter(None, walk.stdout.split("\0")):
             if os.path.basename(path) == ".git":
@@ -519,6 +547,15 @@ def keep_reason(checkout):
     return None
 
 
+def worktree_lock(git):
+    """Why a linked worktree must stay: it was locked on purpose, whichever category lists its folder."""
+    if not git.is_file():
+        return None
+    link = git.read_text(errors="replace").strip()
+    admin = git.parent / link[7:].strip() if link.startswith("gitdir:") else None
+    return "locked with git worktree lock" if admin and (admin / "locked").exists() else None
+
+
 def unpushed(repo):
     """Why a whole clone must stay: its branches and stashes go with it."""
     if ask("git", "-C", repo, "log", "--branches", "--not", "--remotes", "-1", "--format=%h").strip():
@@ -605,7 +642,7 @@ def folder_state(folder, fresh=False, ignored=True):
     for git in filter(None, gits.split("\0")):
         repo = Path(git).parent
         where = "" if repo == folder else f" in {repo.relative_to(folder)}"
-        reason = keep_reason(repo)
+        reason = keep_reason(repo) or worktree_lock(Path(git))
         if not reason and Path(git).is_dir():
             reason = unpushed(repo) or dependents(repo, folder)
         if reason:
@@ -769,6 +806,13 @@ def project_copies():
                         note=f"also at {also}; last commit {last}")
 
 
+def tool_state(folder, fresh=False):
+    """A tool's own folder: a warning on every row, because a tool still in use loses its settings at once."""
+    reason, caution = plain_state(folder, fresh)
+    warning = "may hold this tool's settings and logins: only remove a tool you stopped using"
+    return reason, "" if reason else "; ".join(filter(None, [warning, caution]))
+
+
 def other_tools():
     names = [".cursor", ".codeium", ".gemini", ".ollama", ".openclaw", ".antigravity", ".zencoder", ".junie",
              ".grokbot", ".happier", ".aitk", ".lmstudio", ".windsurf"]
@@ -778,8 +822,7 @@ def other_tools():
             size = size_of(folder)
             if size > MIN["tool"]:
                 yield offer("Other AI tools", str(folder), size, "trash",
-                            lambda fresh=False, f=folder: plain_state(f, fresh), lambda f=folder: trash(f),
-                            note="may hold settings or logins")
+                            lambda fresh=False, f=folder: tool_state(f, fresh), lambda f=folder: trash(f))
 
 
 def sim_devices():
@@ -877,10 +920,11 @@ def databases():
     for name, size in found.items():
         is_test, has_app = test_db(name, found)
         if is_test:
+            # a warning, not a note: only its name says "test", and a dropped database does not come back
+            doubt = "" if has_app else "only its name says it is a test database: check that it is not a real one"
             yield offer("Local MySQL databases", name, size, "gone",
-                        lambda fresh=False, n=name: (busy(n), ""), lambda n=name: drop(n), safe=has_app,
-                        note="tests recreate it" if has_app else
-                             "the name looks like a test database; check that it is not a real one")
+                        lambda fresh=False, n=name, d=doubt: (busy(n), d), lambda n=name: drop(n), safe=has_app,
+                        note="tests recreate it" if has_app else "")
 
 
 def worktrees():
@@ -903,7 +947,8 @@ def worktrees():
                         lambda fresh=False, p=path, k=kept: (
                             ("locked with git worktree lock", "") if k else folder_state(p, fresh)),
                         lambda r=repo, p=path: remove_worktree(r, p),
-                        note="its branch stays in the main project")
+                        note="its branch stays in the main project",
+                        tidy=lambda r=repo, p=path: forget_worktree(r, p))
 
 
 def snapshots():
@@ -915,7 +960,9 @@ def snapshots():
         status = run("tmutil", "status")
         if status.returncode:
             return "cannot check whether a backup is running", ""
-        return ("a Time Machine backup is running" if "Running = 1" in status.stdout else None), ""
+        return ("a Time Machine backup is running" if "Running = 1" in status.stdout else None), (
+            "this Mac's local Time Machine history, the only way to get back anything deleted for good. "
+            "It is removed last")
 
     def delete():
         for date in dates:
@@ -959,15 +1006,188 @@ def free_space():
     return human(shutil.disk_usage(HOME).free)
 
 
-def unread_folders():
-    """What the walk could not read, said once. Links inside those folders are not seen."""
+def scan(on_step=None, on_found=None):
+    """Run every finder once, in order. One that fails is noted and skipped, so the rest still show."""
+    _partial.clear()
+    items = []
+    for step, (finder, label) in enumerate(FINDERS.items(), 1):
+        if on_step:
+            on_step(step, label)
+        try:
+            found = sorted(finder(), key=lambda x: -(x["size"] or 0))
+        except Exception as error:
+            _partial.append(f"Could not look at {label}: {error}")
+            found = []
+        items += found
+        if on_found:
+            on_found(found, items)
     try:
         unread = tree()["unread"]
     except RuntimeError as error:
-        return [str(error)]
-    if not unread:
+        unread = [str(error)]
+    if unread:
+        _partial.append(f"Could not read {len(unread)} places, so links inside them are not seen. "
+                        f"First: {unread[0][:160]}")
+    return items
+
+
+def counted(rows):
+    """Total size with every folder counted once: a row inside another counted row adds nothing."""
+    total, parents = 0, []
+    for x in sorted(rows, key=lambda x: len(x["name"])):
+        name = x["name"]
+        if os.path.isabs(name):
+            if any(name == parent or name.startswith(parent + "/") for parent in parents):
+                continue  # inside a counted folder, or the same folder listed under two categories
+            parents.append(name)
+        total += x["size"] or 0
+    return total
+
+
+def bulk(items):
+    """Which rows the window's "Review and Remove" button ticks: leftovers that carry no warning. Rows with
+    a warning and real projects are left for the user to tick, and a row inside another ticked folder is
+    left out because it goes with that folder."""
+    rows = [(i, x) for i, x in enumerate(items)
+            if x["delete"] and x["leftover"] and x["group"] != COPIES and not x["caution"]]
+    folders = {x["name"] for _, x in rows if os.path.isabs(x["name"])}
+    return [i for i, x in rows if not any(x["name"].startswith(folder + "/") for folder in folders)]
+
+
+def went_with(items, i, gone=()):
+    """Other rows that no longer exist now that row i is removed: folders inside it, or the same folder
+    listed under another category."""
+    name = items[i]["name"]
+    if not os.path.isabs(name):
         return []
-    return [f"Could not read {len(unread)} places, so links inside them are not seen. First: {unread[0]}"]
+    return [j for j, x in enumerate(items) if j != i and j not in gone
+            and (x["name"] == name or x["name"].startswith(name + "/")) and not os.path.lexists(x["name"])]
+
+
+def remove(items, picks, gone, send):
+    """Removes the picked rows, each checked again first, and reports every row that is gone. Returns how
+    many of the picks are gone and the space they held, with no folder counted twice."""
+    went = []
+    for i in sorted(set(picks)):  # snapshots have the highest ids, so they go last
+        if not (0 <= i < len(items) and items[i]["delete"]) or i in gone:
+            continue
+        try:
+            items[i]["delete"]()
+        except Exception as error:
+            send(problem=f"{short(items[i]['name'])}: {error}")
+            continue
+        for j in [i] + went_with(items, i, gone):
+            if j != i and items[j].get("tidy"):
+                items[j]["tidy"]()  # its folder went with row i, so only its own bookkeeping is left
+            gone.add(j)
+            went.append(j)
+            send(done=j)
+    return len(set(picks) & set(went)), counted([items[j] for j in went])
+
+
+def summarize(items):
+    """A scan as numbers, the same ones for the window, the menu bar and the history. Real projects and
+    rows the app never removes are left out, and nothing is counted twice."""
+    rows = [x for x in items if x["leftover"] and x["group"] != COPIES]
+    groups = {}
+    for x in rows:
+        entry = groups.setdefault(x["group"], dict(found=0, removable=0))
+        entry["found"] += x["size"] or 0
+        entry["removable"] += (x["size"] or 0) if x["delete"] else 0
+    usage = shutil.disk_usage(HOME)
+    return dict(time=int(time.time()), free=usage.free, total=usage.total, found=counted(rows),
+                removable=counted([x for x in rows if x["delete"]]), partial=bool(_partial), groups=groups)
+
+
+def history_file():
+    return HOME / "Library/Application Support/Sawdust/history.jsonl"
+
+
+def history():
+    """Earlier scans, oldest first: one line each, totals per category and no paths."""
+    entries = []
+    try:
+        for line in history_file().read_text().splitlines():
+            try:
+                entries.append(json.loads(line))
+            except ValueError:
+                pass
+    except OSError:
+        pass
+    return entries
+
+
+def record(summary, seen):
+    """Add a scan to the history. `seen` marks a scan whose number the user was shown."""
+    path = history_file()
+    kept = (history() + [dict(summary, seen=seen)])[-HISTORY_KEEP:]
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        scratch = path.with_suffix(".tmp")
+        scratch.write_text("".join(json.dumps(entry) + "\n" for entry in kept))
+        os.replace(scratch, path)
+    except OSError:
+        pass  # a full disk or a locked folder must not stop a scan from finishing
+
+
+def notice(summary, earlier):
+    """What to tell the user after a background scan, or None. It speaks up only when leftovers piled up
+    since they last saw the number, or the disk is nearly full. A nearly full disk is mentioned once a week
+    at most. A scan that missed folders warns of nothing."""
+    if summary["partial"] or summary["removable"] < 1e9:
+        return None
+    since = []
+    for entry in reversed([e for e in earlier if not e.get("partial")]):
+        since.append(entry["found"])
+        if entry.get("seen"):
+            break
+    else:
+        since.append(0)  # the user never saw a number
+    piled_up = summary["found"] - min(since) >= NOTICE_GROWTH
+    nearly_full = summary["free"] < summary["total"] * LOW_DISK
+    # a disk that stays nearly full would warn every day: not again within a week of the user seeing the numbers
+    week = summary.get("time", time.time()) - LOW_DISK_EVERY * DAY
+    told = any(entry.get("seen") and entry.get("time", 0) > week for entry in earlier)
+    if not (piled_up or (nearly_full and not told)):
+        return None
+    return (f"{human(summary['found'])} of AI leftovers on this Mac, {human(summary['removable'])} can be "
+            f"removed now. {human(summary['free'])} free.")
+
+
+def when(moment):
+    day = time.strftime("%Y-%m-%d", time.localtime(moment))
+    clock = time.strftime("%H:%M", time.localtime(moment))
+    if day == time.strftime("%Y-%m-%d"):
+        return f"today at {clock}"
+    if day == time.strftime("%Y-%m-%d", time.localtime(time.time() - DAY)):
+        return f"yesterday at {clock}"
+    return time.strftime("%b %d", time.localtime(moment)).replace(" 0", " ")
+
+
+def status():
+    """What the menu bar shows and whether a scan is due, from the history alone."""
+    entries = history()
+    if not entries:
+        return dict(title="", lines=["No scan yet"], due=True)
+    last = entries[-1]
+    whole = [e for e in entries[:-1] if not e.get("partial")]
+    lines = [f"{human(last['found'])} of AI leftovers found"]
+    if last.get("partial"):
+        lines.append("Some folders could not be read, so this may be low")
+    elif whole and abs(last["found"] - whole[-1]["found"]) >= 1e9:  # smaller changes are noise
+        change = last["found"] - whole[-1]["found"]
+        lines.append(f"{'Up' if change > 0 else 'Down'} {human(abs(change))} since {when(whole[-1]['time'])}")
+    lines += [f"{human(last['removable'])} can be removed now", f"{human(last['free'])} free on this Mac",
+              f"Last scan: {when(last['time'])}"]
+    return dict(title=human(last["found"]), lines=lines, due=time.time() - last["time"] >= DAY - 1800)
+
+
+def summary_scan():
+    """The daily background scan. It only looks: it reads no input and runs no delete step."""
+    now = summarize(scan())
+    message = notice(now, history())
+    record(now, seen=bool(message))
+    print(json.dumps(dict(status(), notice=message)))
 
 
 def app():
@@ -979,37 +1199,34 @@ def app():
         usage = shutil.disk_usage(HOME)
         return dict(free=usage.free, total=usage.total)
 
-    items = []
+    def numbers(rows):
+        now = summarize(rows)
+        return dict(found=now["found"], removable=now["removable"])
+
+    def found(rows, items):
+        for number, x in enumerate(rows, len(items) - len(rows)):
+            path = x["name"] if os.path.isabs(x["name"]) and os.path.exists(x["name"]) else None
+            send(item=dict(id=number, group=x["group"], name=short(x["name"]), path=path, size=x["size"],
+                           text=human(x["size"]), note=x["note"], caution=x["caution"], reason=x["reason"],
+                           fix=hint(x["reason"]), safe=x["safe"], how=x["delete"].how if x["delete"] else ""))
+        send(summary=numbers(items))
+
     send(folders=[str(f) for f in saved_folders()], saved=settings_file().exists(), disk=disk(),
          log=str(HOME / "Library/Logs/sawdust.log"),
          groups=[dict(title=title, blurb=blurb) for title, blurb in GROUPS.items()])
-    for step, (finder, label) in enumerate(FINDERS.items(), 1):
-        send(status=f"Step {step} of {len(FINDERS)}: looking at {label}", step=step, steps=len(FINDERS))
-        try:
-            found = sorted(finder(), key=lambda x: -(x["size"] or 0))
-        except Exception as error:
-            send(problem=f"Could not look at {label}: {error}")
-            continue
-        for x in found:
-            path = x["name"] if os.path.isabs(x["name"]) and os.path.exists(x["name"]) else None
-            send(item=dict(id=len(items), group=x["group"], name=short(x["name"]), path=path, size=x["size"],
-                           text=human(x["size"]), note=x["note"], caution=x["caution"], reason=x["reason"],
-                           fix=hint(x["reason"]), safe=x["safe"], how=x["delete"].how if x["delete"] else ""))
-            items.append(x)
-    for line in unread_folders():
+    items = scan(lambda step, label: send(status=f"Step {step} of {len(FINDERS)}: looking at {label}", step=step,
+                                          steps=len(FINDERS)), found)
+    for line in list(dict.fromkeys(_partial))[:20]:
         send(problem=line)
-    send(ready=True, disk=disk())
+    record(summarize(items), seen=True)
+    send(ready=True, disk=disk(), summary=numbers(items), bulk=bulk(items))
+    gone = set()
     for line in sys.stdin:
         refresh_if_stale()
-        for i in sorted(set(json.loads(line))):  # snapshots have the highest ids, so they go last
-            if not (0 <= i < len(items) and items[i]["delete"]):
-                continue
-            try:
-                items[i]["delete"]()
-                send(done=i)
-            except Exception as error:
-                send(problem=f"{short(items[i]['name'])}: {error}")
-        send(ready=True, deleted=True, disk=disk())
+        removed, freed = remove(items, json.loads(line), gone, send)
+        left = [dict(x, delete=None, leftover=False) if i in gone else x for i, x in enumerate(items)]
+        send(ready=True, deleted=True, removed=removed, freed=freed, disk=disk(), summary=numbers(left),
+             bulk=bulk(left))
 
 
 def main():
@@ -1020,28 +1237,27 @@ def main():
             save_folders([f.strip() for f in answer.split(",") if f.strip()])
     print(f"Project folders: {', '.join(map(str, saved_folders())) or 'none'}  (change with --set-folders)")
     print(f"Free now: {free_space()}. Scanning (a few minutes)...")
-    items = []
-    for finder in FINDERS:
-        try:
-            found = sorted(finder(), key=lambda x: -(x["size"] or 0))
-        except Exception as error:  # one broken finder must not hide the rest
-            print(f"  ({finder.__name__} skipped: {error})", file=sys.stderr)
-            continue
+
+    def show(found, items):
         if not found:
-            continue
+            return
         total = None if all(x["size"] is None for x in found) else sum(x["size"] or 0 for x in found)
         print(f"\n{found[0]['group']}  ({human(total)})")
-        for x in found:
-            items.append(x)
-            number = f"{len(items):>3}" if x["delete"] else "  -"
+        for number, x in enumerate(found, len(items) - len(found) + 1):
             how = {"trash": "to Trash", "gone": "for good"}.get(getattr(x["delete"], "how", ""), "")
             detail = "; ".join(filter(None, [f"kept: {x['reason']}" if x["reason"] else how, x["note"]]))
-            print(f"{number}{'*' if x['safe'] else ' '} {human(x['size']):>8}  {short(x['name'])}  ({detail})")
+            mark = f"{number:>3}" if x["delete"] else "  -"
+            print(f"{mark}{'*' if x['safe'] else ' '} {human(x['size']):>8}  {short(x['name'])}  ({detail})")
             if x["caution"]:
                 print(f"               ! {x['caution']}")
 
-    for line in unread_folders():
-        print(f"\nNote: {line}")
+    items = scan(on_found=show)
+    now = summarize(items)
+    record(now, seen=True)
+    print(f"\nAI leftovers: {human(now['found'])} found, {human(now['removable'])} can be removed now. "
+          "Each folder is counted once; your real projects are not counted.")
+    for line in dict.fromkeys(_partial):
+        print(f"Note: {line}")
     if "--list" in sys.argv or not sys.stdin.isatty():
         return
     print("\n* = safe: comes back by itself. '-' rows are kept. '!' lines say what else is affected.")
@@ -1054,19 +1270,16 @@ def main():
             print(f"  {i + 1:>3} {'FOR GOOD' if x['delete'].how == 'gone' else 'to Trash'}  {short(x['name'])}"
                   + (f"\n        ! {x['caution']}" if x["caution"] else ""))
         gone = sum(1 for i in chosen if items[i]["delete"].how == "gone")
-        if input(f"{len(chosen)} items, {gone} of them deleted for good. Type delete to go ahead: ") != "delete":
+        many = f"{len(chosen)} item{'' if len(chosen) == 1 else 's'}"
+        if input(f"{many}, {gone} of them deleted for good. Type delete to go ahead: ") != "delete":
             return print("Nothing removed.")
     except ValueError as error:
         return print(f"Nothing removed: {error}")
     except (EOFError, KeyboardInterrupt):
         return print("\nNothing removed.")
     refresh_if_stale()
-    for i in chosen:
-        try:
-            items[i]["delete"]()
-            print(f"done    {short(items[i]['name'])}")
-        except Exception as error:
-            print(f"SKIPPED {short(items[i]['name'])}: {error}")
+    remove(items, chosen, set(), lambda done=None, problem=None: print(
+        f"SKIPPED {problem}" if problem else f"done    {short(items[done]['name'])}"))
     print(f"Free now: {free_space()}. What was removed is listed in ~/Library/Logs/sawdust.log.")
     print("Items in the Trash free nothing until you empty it, and local snapshots hold on to deleted files.")
 
@@ -1102,9 +1315,23 @@ def protocol_selftest():
         old = time.time() - 3 * 3600
         for path in (junk, junk.parent, junk.parent.parent):
             os.utime(path, (old, old))
-        task = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--app"], text=True,
-                                env=dict(os.environ, HOME=str(home), SAWDUST_TEMP=str(tmp)),
-                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        env = dict(os.environ, HOME=str(home), SAWDUST_TEMP=str(tmp))
+        me = [sys.executable, os.path.abspath(__file__)]
+        log, past = home / "Library/Logs/sawdust.log", home / "Library/Application Support/Sawdust/history.jsonl"
+
+        # the daily scan only looks: the planted cache survives, nothing is logged, one history line appears
+        quiet = subprocess.run(me + ["--summary"], env=env, capture_output=True, text=True,
+                               stdin=subprocess.DEVNULL, timeout=900)
+        told = json.loads(quiet.stdout)
+        assert set(told) == {"title", "lines", "due", "notice"} and told["due"] is False, told
+        assert junk.exists() and not log.exists()
+        entries = [json.loads(line) for line in past.read_text().splitlines()]
+        assert len(entries) == 1 and {"time", "free", "found", "removable", "partial", "groups", "seen"} <= set(entries[0])
+        assert not any("/" in name for name in entries[0]["groups"])  # totals per category, never paths
+        again = subprocess.run(me + ["--status"], env=env, capture_output=True, text=True, timeout=60)
+        assert json.loads(again.stdout)["title"] == told["title"] and len(past.read_text().splitlines()) == 1
+
+        task = subprocess.Popen(me + ["--app"], text=True, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
         def until_ready():
             messages = []
@@ -1117,9 +1344,14 @@ def protocol_selftest():
         first = until_ready()
         rows = [m["item"] for m in first if "item" in m]
         assert first[0]["saved"] is False and "groups" in first[0] and not [m for m in first if "problem" in m]
+        assert set(first[-1]["summary"]) == {"found", "removable"}  # the window shows the same numbers
+        assert json.loads(past.read_text().splitlines()[-1])["seen"] is True
         target = [r for r in rows if r["name"] == "~/.codex/cache"]
         assert len(target) == 1 and target[0]["how"] == "gone" and target[0]["safe"], target
         assert all(r["how"] in ("trash", "gone") or r["reason"] for r in rows)  # every locked row says why
+        by_id = {r["id"]: r for r in rows}  # the button's rows: the planted cache, and none with a warning
+        assert target[0]["id"] in first[-1]["bulk"]
+        assert all(by_id[i]["how"] and not by_id[i]["caution"] for i in first[-1]["bulk"])
         task.stdin.write(json.dumps([target[0]["id"], 99999]) + "\n")
         task.stdin.flush()
         replies = until_ready()
@@ -1127,7 +1359,10 @@ def protocol_selftest():
         task.wait(60)
         assert {"done": target[0]["id"]} in replies and replies[-1].get("deleted") is True, replies
         assert not junk.exists() and junk.parent.exists()
-        assert "emptied" in (home / "Library/Logs/sawdust.log").read_text()
+        assert "emptied" in log.read_text()
+        assert replies[-1]["summary"]["removable"] <= first[-1]["summary"]["removable"]
+        assert (replies[-1]["removed"], replies[-1]["freed"]) == (1, target[0]["size"])
+        assert target[0]["id"] not in replies[-1]["bulk"]
 
 
 def run_selftest(temp):
@@ -1292,6 +1527,24 @@ def run_selftest(temp):
     assert git("-C", app_repo, "branch", "--list", "side").strip()
     git("-C", app_repo, "worktree", "prune")
 
+    # a temp folder that is also a worktree is listed twice. Removed through either row it leaves its
+    # project's list, and while it is locked with git neither row can remove it
+    twin = TEMP / "wt-twin"
+    git("-C", app_repo, "worktree", "add", "-q", twin, "-b", "twin")
+    age(projects, TEMP)
+    pair = [offer("Temporary project copies", str(twin), 1, "trash",
+                  lambda fresh=False: folder_state(twin, fresh), lambda: trash(twin)),
+            next(x for x in worktrees() if x["name"] == str(twin))]
+    assert bulk(pair) == [0, 1] and pair[1]["tidy"]
+    git("-C", app_repo, "worktree", "lock", twin)
+    assert folder_state(twin)[0] == "locked with git worktree lock"
+    assert "left alone: locked with git worktree lock" in raises(pair[0]["delete"]) and twin.is_dir()
+    git("-C", app_repo, "worktree", "unlock", twin)
+    heard = []
+    assert remove(pair, [0, 1], set(), lambda **message: heard.append(message))[0] == 2
+    assert not twin.exists() and "wt-twin" not in run("git", "-C", app_repo, "worktree", "list").stdout
+    assert heard == [dict(done=0), dict(done=1)] and git("-C", app_repo, "branch", "--list", "twin").strip()
+
     # a clone in a chat folder: unpushed commits, stashes, and files only it has
     chat = codex / "2026-01-01/chat"
     clone = chat / "clone"
@@ -1410,6 +1663,130 @@ def run_selftest(temp):
     refresh_if_stale()
     assert "tree" not in _index
 
+    # the headline number: each folder once; real projects and never-removed rows are left out
+    def row(group, name, size, removable=True):
+        return item(group, name, size, step if removable else None, leftover=True,
+                    reason="" if removable else "in use right now")
+    listed = [row("Chats and generated files", "/a/chat", 10e9, removable=False),
+              row("Chats and generated files", "/a/chat/work/big", 4e9),  # inside the locked chat folder
+              row("Git worktrees", "/a/chat/wt", 1e9),  # also inside it
+              row("Temporary project copies", "/a/chat-two", 1e9),  # a sibling, not a child
+              row("Dependencies and build output", "/p/app/node_modules", 2e9),
+              row(COPIES, "/p/app", 50e9),  # a real project
+              row("iPhone and iPad simulators", "Phone [iOS]", 3e9),
+              item("Chats and generated files", "/h/.claude/projects: recent transcripts", 9e9)]  # only listed
+    _partial.clear()
+    figures = summarize(listed)
+    assert (figures["found"], figures["removable"], figures["partial"]) == (16e9, 11e9, False)
+    assert COPIES not in figures["groups"] and figures["groups"]["Chats and generated files"]["found"] == 14e9
+
+    # the Review and Remove button: leftovers with no warning. Locked rows, real projects, rows with a
+    # warning and rows inside another ticked folder stay unticked
+    warned = item("Dependencies and build output", "/p/web/node_modules", 1e9, step, caution="x links into it",
+                  leftover=True)
+    assert bulk(listed + [warned]) == [1, 2, 3, 4, 6]
+    nested = [row("Temporary project copies", "/t/copy", 5e9),
+              row("Dependencies and build output", "/t/copy/node_modules", 2e9),
+              row("Git worktrees", "/t/copy", 5e9)]  # the same folder under a second category
+    assert bulk(nested) == [0, 2] and counted(nested) == 5e9 and bulk([]) == []
+
+    # removing: a folder that went with its parent is reported gone instead of failing, and is counted once
+    parent, other, kept = TEMP / "sweep", TEMP / "sweep-other", TEMP / "sweep-kept"
+    for folder in (parent / "node_modules", other, kept / "inner"):
+        folder.mkdir(parents=True)
+
+    def twice():
+        raise AssertionError("a row that went with its folder was removed again")
+    sweep = [item("Temporary project copies", str(parent), 5e9,
+                  action("trash", lambda: None, lambda: trash(parent)), leftover=True),
+             item("Dependencies and build output", str(parent / "node_modules"), 2e9,
+                  action("trash", lambda: None, twice), leftover=True),
+             item(COPIES, str(parent), 5e9, action("trash", lambda: None, twice), leftover=True),
+             item("Temporary project copies", str(other), 1e9,
+                  action("trash", lambda: "in use right now", twice), leftover=True),
+             item("Caches and logs", str(kept), 1e9, action("gone", lambda: None, lambda: None), leftover=True),
+             item("Caches and logs", str(kept / "inner"), 1e9, reason="in use right now", leftover=True)]
+    said, gone = [], set()
+    assert remove(sweep, [0, 1, 3, 4, 99], gone, lambda **message: said.append(message)) == (3, 6e9)
+    assert gone == {0, 1, 2, 4} and [m["done"] for m in said if "done" in m] == [0, 1, 2, 4]
+    assert [m["problem"] for m in said if "problem" in m] == [f"{short(str(other))}: left alone: in use right now"]
+    assert not parent.exists() and other.is_dir() and (kept / "inner").is_dir()  # still there, so still listed
+    assert remove(sweep, [0, 1], gone, lambda **message: said.append(message)) == (0, 0)  # nothing happens twice
+    left = [dict(x, delete=None, leftover=False) if i in gone else x for i, x in enumerate(sweep)]
+    assert bulk(left) == [3] and summarize(left)["found"] == 2e9  # what was skipped or locked remains
+
+    # rows that need a look before they go carry a warning, so the button never ticks them
+    real_which = shutil.which
+
+    def canned(*cmd, **options):
+        asked = " ".join(map(str, cmd))
+        out = ("com.apple.TimeMachine.2026-01-02-030405.local\n" if "listlocalsnapshots" in asked else
+               "Running = 0" if "tmutil status" in asked else
+               "app\t10\napp_testing\t20\nother_test\t30\n" if "information_schema.schemata" in asked else "0")
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+    real_run, shutil.which = run, lambda name: "/canned/mysql"
+    globals()["run"] = canned
+    try:
+        special = [*databases(), *snapshots()]
+    finally:
+        globals()["run"], shutil.which = real_run, real_which
+    by_name = {x["name"]: x for x in special}
+    assert by_name["app_testing"]["safe"] and not by_name["app_testing"]["caution"]
+    assert "check that it is not a real one" in by_name["other_test"]["caution"] and not by_name["other_test"]["safe"]
+    assert "Time Machine history" in by_name["1 snapshots"]["caution"] and by_name["1 snapshots"]["delete"].how == "gone"
+    assert [special[i]["name"] for i in bulk(special)] == ["app_testing"]
+
+    # when to speak up after a background scan
+    base = dict(free=500e9, total=1000e9, partial=False)
+    seen_20 = [dict(base, found=20e9, removable=20e9, seen=True)]
+    assert notice(dict(base, found=6e9, removable=6e9), []).startswith("6.0 GB of AI leftovers on this Mac")
+    assert notice(dict(base, found=4e9, removable=4e9), []) is None  # not much yet
+    assert notice(dict(base, found=24e9, removable=24e9), seen_20) is None  # 4 GB more than last seen
+    assert notice(dict(base, found=26e9, removable=26e9), seen_20)  # 6 GB more
+    assert notice(dict(base, found=8e9, removable=8e9), seen_20 + [dict(base, found=2e9, removable=2e9)])  # again
+    assert notice(dict(base, found=26e9, removable=26e9, partial=True), seen_20) is None  # missed folders
+    assert notice(dict(base, found=26e9, removable=5e8), seen_20) is None  # nothing can be removed
+    assert notice(dict(base, free=50e9, found=21e9, removable=21e9), seen_20)  # the disk is nearly full
+    today = int(time.time())  # a nearly full disk is mentioned once a week at most; piling up still speaks
+    full = dict(base, time=today, free=50e9, found=21e9, removable=21e9)
+    assert notice(full, [dict(seen_20[0], time=today - 3 * DAY)]) is None
+    assert notice(full, [dict(seen_20[0], time=today - 8 * DAY)])
+    assert notice(full, [dict(seen_20[0], time=today - 3 * DAY, seen=False)])  # scanned then, but never shown
+    assert notice(dict(full, found=26e9, removable=26e9), [dict(seen_20[0], time=today - 3 * DAY)])
+    assert notice(dict(base, found=24e9, removable=24e9),
+                  seen_20 + [dict(base, found=1e9, removable=1e9, partial=True)]) is None  # no partial baseline
+
+    # the history and what the menu bar shows
+    assert status() == dict(title="", lines=["No scan yet"], due=True)
+    record(dict(base, time=int(time.time()) - 2 * DAY, found=20e9, removable=10e9, groups={}), seen=True)
+    assert status()["due"] is True and status()["title"] == "20.0 GB"
+    record(dict(base, time=int(time.time()), found=26e9, removable=12e9, groups={}), seen=False)
+    shown = status()
+    assert shown["title"] == "26.0 GB" and shown["due"] is False
+    assert shown["lines"][0] == "26.0 GB of AI leftovers found" and shown["lines"][1].startswith("Up 6.0 GB since ")
+    assert shown["lines"][2:4] == ["12.0 GB can be removed now", "500.0 GB free on this Mac"]
+    record(dict(base, time=int(time.time()), found=3e9, removable=1e9, partial=True, groups={}), seen=False)
+    assert "could not be read" in status()["lines"][1]
+    for _ in range(HISTORY_KEEP + 5):
+        record(dict(base, time=1, found=0, removable=0, groups={}), seen=False)
+    assert len(history()) == HISTORY_KEEP
+    history_file().unlink()
+    history_file().parent.rmdir()
+    history_file().parent.write_text("in the way")  # the history cannot be written
+    record(dict(base, time=1, found=0, removable=0, groups={}), seen=False)  # and that is not an error
+    assert history() == []
+    history_file().parent.unlink()
+
+    # a size that timed out marks the scan as partial, so no change or warning is worked out from it
+    real_run = run
+    globals()["run"] = lambda *cmd, **options: subprocess.CompletedProcess(cmd, 1, "", "Command 'du' timed out")
+    try:
+        _partial.clear()
+        assert size_of("/anything") == 0 and "timed out" in _partial[0] and summarize([])["partial"] is True
+    finally:
+        globals()["run"] = real_run
+    _partial.clear()
+
     # every finder end to end: what it offers, what it locks, and the re-check at delete time
     MIN.update(dict.fromkeys(MIN, 0))
     git("-C", app_repo, "worktree", "add", "-q", projects / "app-locked", "-b", "locked")
@@ -1417,13 +1794,16 @@ def run_selftest(temp):
     (HOME / ".cursor").mkdir()
     (HOME / ".cursor/settings").write_text("x")
     age(projects, codex, TEMP, HOME / ".codex", HOME / ".cursor", HOME / ".claude")
-    rows = {x["name"]: x for finder in (outputs, temp_folders, build_folders, project_copies, other_tools,
-                                        worktrees) for x in finder()}
+    rows = {x["name"]: x for x in scan()}
+    assert not _partial and rows[str(app_repo)]["leftover"] and summarize(list(rows.values()))["found"] > 0
     assert rows[str(projects / "app-locked")]["reason"] == "locked with git worktree lock"
     assert rows[str(app_repo)]["reason"].startswith("the checkout at")
     assert rows[str(lender)]["reason"] == f"git data here is used by {short(borrower)}"
     assert rows[str(TEMP / "scratch")]["reason"] == "holds keys or data found nowhere else in app: only.keystore"
     assert rows[str(HOME / ".cursor")]["delete"].how == "trash"
+    assert "only remove a tool you stopped using" in rows[str(HOME / ".cursor")]["caution"]
+    ticked = [list(rows.values())[i] for i in bulk(list(rows.values()))]
+    assert not any(x["caution"] or x["group"] == COPIES or not x["delete"] for x in ticked)
     assert rows[f"{logs}: recent transcripts, memory and tool output"]["reason"] == "never deleted by this app"
     deps = rows[str(app_repo / "node_modules")]
     assert deps["delete"].how == "trash" and "linked links into it" in deps["caution"]
@@ -1445,7 +1825,10 @@ def run_selftest(temp):
     secret.chmod(0)
     try:
         _index.clear()
-        assert tree()["unread"] and "Could not read 1 places" in unread_folders()[0]
+        _partial.clear()
+        assert tree()["unread"] and size_of(projects / "user") >= 0 and "Could not measure" in _partial[0]
+        scan()
+        assert any("Could not read 1 places" in line for line in _partial) and summarize([])["partial"] is True
         row = offer("Temporary project copies", "x", 1, "trash", lambda fresh: folder_state(projects / "user", fresh),
                     lambda: None)
         assert row["delete"] is None and row["reason"].startswith("cannot check it")
@@ -1457,4 +1840,6 @@ if __name__ == "__main__":
     if "--set-folders" in sys.argv:
         save_folders(sys.argv[sys.argv.index("--set-folders") + 1:])
     else:
-        selftest() if "--selftest" in sys.argv else app() if "--app" in sys.argv else main()
+        modes = {"--selftest": selftest, "--app": app, "--summary": summary_scan,
+                 "--status": lambda: print(json.dumps(status()))}
+        next((run_mode for flag, run_mode in modes.items() if flag in sys.argv), main)()
