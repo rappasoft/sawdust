@@ -454,7 +454,7 @@ struct ScanBanner: View {
                     ProgressView(value: scanner.progress)
                     Text(moment.date.timeIntervalSince(scanner.lastMessage) > 20
                          ? "Still on this step. Big folders take a while. If macOS is asking whether Sawdust may "
-                           + "read a folder, the scan waits for your answer."
+                           + "read a folder, the scan waits a minute for your answer, then goes on without it."
                          : "Results appear as each step finishes. A full scan takes a few minutes.")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }

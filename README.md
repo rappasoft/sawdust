@@ -106,7 +106,8 @@ open /Applications/Sawdust.app
 script. Run it from Applications if you use the daily scan: see Limits.
 
 On first launch it asks where your projects are. macOS may also ask whether Sawdust can read some folders;
-without that it cannot see what is in them.
+without that it cannot see what is in them. A scan waits a minute for your answer, then goes on without
+that folder, lists it under Problems and treats its totals as incomplete. Scan again once you have answered.
 
 Built and tested on one Mac running macOS 27.2 with Xcode 27.3. It is compiled for macOS 14 and later, but
 has not been run on anything earlier than that Mac's version.

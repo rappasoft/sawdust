@@ -11,7 +11,7 @@
 Every row is checked twice with the same rule: once to decide whether it may be ticked, and again right
 before it is removed. A check that cannot run locks the row; it never reads as "all clear".
 """
-import calendar, filecmp, fnmatch, glob, json, os, re, shutil, signal, subprocess, sys, tempfile, time
+import calendar, filecmp, fnmatch, glob, json, os, re, shutil, signal, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 HOME = Path.home()
@@ -19,6 +19,8 @@ TEMP = Path(os.environ.get("SAWDUST_TEMP", "/private/tmp"))  # the override is f
 OLD_DAYS = 30           # transcripts older than this are offered
 RECENT_MINUTES = 120    # anything written to more recently counts as in use
 STALE_SECONDS = 600     # a delete that starts this long after the scan walks the disk again first
+ACCESS_WAIT = 60        # seconds to wait for the answer to a macOS folder pop-up before leaving the folder out
+ACCESS_RECHECK = 2      # and for each further folder, once one got no answer
 MIN = dict(part=500e6, temp=100e6, build=50e6, copy=50e6, tool=10e6)  # smaller things are not worth a row
 DAY = 86400
 NOTICE_GROWTH = 5e9     # warn when this much more has piled up than when the user last saw the number
@@ -102,6 +104,8 @@ HINTS = [  # start of a lock reason: what the user can do about it
     ("a Time Machine backup is running", "Wait for the backup to finish, then press Rescan."),
     ("it is running", "Shut it down, then press Rescan."),
     ("something is connected", "A program is connected to this database. Close it, then press Rescan."),
+    ("macOS has not let", "macOS is waiting for your answer about this folder. Answer its pop-up, then press "
+                          "Rescan."),
     ("cannot", "A safety check could not run here, so it is left alone."),
     ("the only copy", "Every other copy is gone or sits in a temporary folder, so this one stays."),
     ("app data", "The app needs this file. Clear it from inside the app instead."),
@@ -118,6 +122,9 @@ def run(*cmd, timeout=900, finish=False):
     """Run a command and wait for it in short steps, so a scan stops with whatever started it. A command can
     sit for an hour while macOS waits for an answer about a folder, and would otherwise go on unseen after
     the window is gone. `finish` is for commands that change something: those are never cut short."""
+    stuck = next((c for c in cmd[1:] if _waited and str(c).startswith("/") and held(c)), None)
+    if stuck is not None:  # it would only stand still there
+        return subprocess.CompletedProcess(cmd, 1, "", f"macOS has not let Sawdust read {short(stuck)} yet")
     # GIT_OPTIONAL_LOCKS=0: looking at a checkout must not write to it. Without it `git status` rewrites
     # .git/index, and the folder then looks as if something had just changed it
     try:
@@ -269,6 +276,8 @@ def offer(group, name, size, how, state, do, safe=False, note="", tidy=None):
             return state(fresh)
         except RuntimeError as error:
             return f"cannot check it ({error})", ""
+    if os.path.isabs(str(name)) and held(name):
+        return item(group, name, size, reason="macOS has not let Sawdust read it yet", leftover=True, tidy=tidy)
     why, caution = reason(False)
     if why:
         return item(group, name, size, reason=why, leftover=True, tidy=tidy)
@@ -358,7 +367,7 @@ def save_folders(folders):
 
 def project_roots():
     extra = [HOME / "Documents/Codex", HOME / ".codex/worktrees"]
-    return outermost(saved_folders() + [f for f in extra if f.is_dir()])
+    return outermost(f for f in saved_folders() + [f for f in extra if f.is_dir()] if readable(f))
 
 
 def temp_roots():
@@ -397,8 +406,73 @@ _index = {}  # name: (built at, value)
 
 def cached(name, build):
     if name not in _index:
-        _index[name] = (time.time(), build())
-    return _index[name][1]
+        try:
+            _index[name] = (time.time(), build())
+        except RuntimeError as error:
+            _index[name] = (time.time(), error)  # a walk that failed is not started again by every row
+    value = _index[name][1]
+    if isinstance(value, RuntimeError):
+        raise value
+    return value
+
+
+_waited = []  # folders the scan now running found waiting for macOS
+_given = []   # folders it could read, which settles the matter for everything inside them
+
+
+def area_of(folder):
+    """The whole place macOS asks about at once: Documents or Desktop, a cloud folder, or a whole disk."""
+    real = Path(os.path.realpath(folder))
+    for base in (HOME / "Library", HOME, Path("/Volumes")):
+        try:
+            return str(base / real.relative_to(base).parts[0])
+        except (ValueError, IndexError):
+            pass
+    return str(real)
+
+
+def held(path):
+    """True for anything this scan must not look into, because macOS would stop the read until its pop-up
+    is answered: a folder that got no answer, and anything else in the same protected place that was not
+    seen to be readable. A folder once chosen for Sawdust stays readable inside such a place, so what
+    could be read is never treated as held."""
+    if not _waited:
+        return False
+    real = os.path.realpath(path)
+
+    def within(folders):
+        return any(real == folder or real.startswith(folder + "/") for folder in folders)
+    return not within(_given) and (within(_waited) or within({area_of(folder) for folder in _waited}))
+
+
+def readable(folder):
+    """False while macOS holds this folder back. It stops a read until its pop-up is answered, which is
+    forever when nobody is there. So the scan waits for the first such folder, then leaves these folders
+    out and says so, instead of standing still at them."""
+    def build():
+        real = os.path.realpath(folder)
+        if any(real == stuck or real.startswith(stuck + "/") for stuck in _waited):
+            return False
+        seen = []
+
+        def look():
+            try:
+                os.listdir(folder)
+                seen.append("read")
+            except OSError:
+                seen.append("refused")  # missing, or refused outright: the finders report that themselves
+        asker = threading.Thread(target=look, daemon=True)
+        asker.start()
+        asker.join(ACCESS_RECHECK if _waited else ACCESS_WAIT)
+        if seen:
+            if seen[0] == "read":
+                _given.append(real)
+            return True
+        _waited.append(real)
+        _partial.append(f"macOS has not let Sawdust read {short(real)} yet, so it was left out. Answer its "
+                        "pop-up, then scan again.")
+        return False
+    return cached(f"access {folder}", build)
 
 
 def refresh_if_stale():
@@ -621,7 +695,9 @@ def siblings(checkout, folder):
     paths = [line[9:] for line in ask("git", "-C", checkout, "worktree", "list", "--porcelain").splitlines()
              if line.startswith("worktree ")]
     paths += clones()[0].get(repo_key(checkout), [])
-    kept = {os.path.realpath(p) for p in paths if os.path.isdir(p) and not inside(p, folder) and not in_temp(p)}
+    # a copy macOS holds back cannot be compared, so it does not vouch for anything
+    kept = {os.path.realpath(p) for p in paths
+            if os.path.isdir(p) and not inside(p, folder) and not in_temp(p) and not held(p)}
     return [Path(p) for p in sorted(kept)]
 
 
@@ -736,7 +812,8 @@ def old_transcripts(root):
 
 def outputs():
     group = "Chats and generated files"
-    for chat in sorted((HOME / "Documents/Codex").glob("*/*")):
+    codex = HOME / "Documents/Codex"
+    for chat in sorted(codex.glob("*/*")) if readable(codex) else []:
         if chat.is_dir() and not chat.is_symlink():
             row = offer(group, str(chat), size_of(chat), "trash",
                         lambda fresh=False, c=chat: folder_state(c, fresh), lambda c=chat: trash(c),
@@ -770,7 +847,7 @@ def outputs():
         yield item(group, str(sessions), size_of(sessions),
                    reason="delete these sessions from inside the Claude app")
     for path in [*sorted(HOME.glob(".codex/*.sqlite")), HOME / "Documents/ChatGPT"]:
-        if path.exists() and size_of(path) > 100e6:
+        if path.exists() and readable(path if path.is_dir() else path.parent) and size_of(path) > 100e6:
             yield item(group, str(path), size_of(path), reason="app data")
 
 
@@ -1035,6 +1112,10 @@ def free_space():
 def scan(on_step=None, on_found=None):
     """Run every finder once, in order. One that fails is noted and skipped, so the rest still show."""
     _partial.clear()
+    _waited.clear()
+    _given.clear()
+    for name in [name for name in _index if name.startswith("access ")]:
+        del _index[name]  # which folders macOS lets us read is asked again for every scan
     items = []
     for step, (finder, label) in enumerate(FINDERS.items(), 1):
         if on_step:
@@ -1802,6 +1883,65 @@ def run_selftest(temp):
     record(dict(base, time=1, found=0, removable=0, groups={}), seen=False)  # and that is not an error
     assert history() == []
     history_file().parent.unlink()
+
+    # a folder macOS holds back (its pop-up unanswered) is left out after one wait, and the scan says so
+    asked, asked_too, chosen = HOME / "Asked/code", HOME / "Asked too", HOME / "Asked/chosen"
+    for folder in (asked, asked_too, chosen / "app"):
+        folder.mkdir(parents=True)
+    beside = HOME / "Asked/app-beside"  # another checkout of the app, in the place that will be held back
+    git("-C", app_repo, "worktree", "add", "-q", beside, "-b", "beside")
+    assert beside in siblings(app_repo, TEMP / "none")
+    real_listdir, real_saved, waits = os.listdir, saved_folders, (ACCESS_WAIT, ACCESS_RECHECK)
+    os.listdir = lambda path=".": time.sleep(3) if Path(path) in (asked, asked_too) else real_listdir(path)
+    globals().update(ACCESS_WAIT=0.5, ACCESS_RECHECK=0.1,
+                     saved_folders=lambda: [projects, chosen, asked, asked_too])
+    try:
+        _index.clear()
+        _partial.clear()
+        _waited.clear()
+        _given.clear()
+        began = time.time()
+        assert [short(root) for root in project_roots() if "Asked" in str(root)] == ["~/Asked/chosen"]
+        assert projects in project_roots() and 0.5 <= time.time() - began < 2  # one long wait, then short ones
+        assert readable(projects) and not readable(asked) and len(_partial) == 2
+        assert "has not let Sawdust read ~/Asked/code yet" in _partial[0] and summarize([])["partial"] is True
+        # the rest of that place is off limits from then on: no command, no row and no comparison looks in
+        # there. A folder that could be read, like one once chosen for Sawdust, stays in
+        assert held(HOME / "Asked/other/deep") and held(asked / "deep") and not held(projects)
+        assert not held(chosen / "app") and run("du", "-skx", chosen / "app").returncode == 0
+        began = time.time()
+        refused = run("du", "-skx", HOME / "Asked/other")
+        assert refused.returncode == 1 and "has not let Sawdust read ~/Asked/other" in refused.stderr
+        assert size_of(asked) == 0 and time.time() - began < 1
+
+        def never(fresh=False):
+            raise AssertionError("a row in a held-back place was looked into")
+        locked = offer("Git worktrees", str(HOME / "Asked/wt"), 5, "trash", never, never)
+        assert locked["delete"] is None and locked["reason"] == "macOS has not let Sawdust read it yet"
+        assert "Answer its pop-up" in hint(locked["reason"])
+        assert beside not in siblings(app_repo, TEMP / "none")  # it cannot be compared, so it vouches for nothing
+        assert area_of(HOME / "Documents/Work/app") == str(HOME / "Documents")
+        assert area_of(HOME / "Library/Mobile Documents/x/y") == str(HOME / "Library/Mobile Documents")
+        assert area_of("/Volumes/Disk/code/app") == "/Volumes/Disk" and area_of("/opt/code/app") == "/opt/code/app"
+    finally:
+        os.listdir = real_listdir
+        globals().update(ACCESS_WAIT=waits[0], ACCESS_RECHECK=waits[1], saved_folders=real_saved)
+        _index.clear()
+        _partial.clear()
+        _waited.clear()
+        _given.clear()
+    git("-C", app_repo, "worktree", "remove", "--force", beside)
+
+    # a walk that failed is not started again by every row of the same scan
+    walks = []
+
+    def failing_walk():
+        walks.append(1)
+        raise RuntimeError("could not walk the project folders")
+    for _ in range(3):
+        assert "could not walk" in raises(cached, "failing walk", failing_walk)
+    assert walks == [1]
+    del _index["failing walk"]
 
     # a scan stops with whatever started it, and takes the command in flight with it. A command that
     # changes something is allowed to end
