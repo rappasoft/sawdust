@@ -39,20 +39,32 @@ where the space is.
 Nothing is removed until you tick it and confirm. A row is **locked**, with the reason shown, when:
 
 - a program has files open in it, or it changed in the last two hours
-- it holds git work that exists nowhere else: uncommitted changes, unpushed commits, stashes, or commits
-  on no branch
+- it holds git work that exists nowhere else: uncommitted changes, also in files git was told to stop
+  watching, unpushed commits, stashes, or commits on no branch. Submodules and bare repositories inside it
+  are checked as well
 - it holds signing keys, databases or uploads that git ignores and no other copy of the project has
 - another checkout is built on it, or it would be deleted for good while a project still links into it
 
+The git checks run on every folder that can hold a project: temporary copies, chat folders, worktrees,
+project copies, dependency folders and the folders of other AI tools. Caches, generated images, archived
+chats and the undo history are treated as plain files and are not looked into for git work. Folders that
+tools generate, such as `node_modules`, are not searched for keys.
+
 A row gets a **warning** when removing it affects something else, for example a `node_modules` folder that
-another copy links to, or files that exist only in that copy. Folders of other AI tools, databases that only
-their name marks as test copies, and local snapshots always carry one.
+another copy links to, files that exist only in that copy, or the only copy of a project outside temporary
+folders. Some rows always carry one, because removing them loses something by design: chat folders,
+generated images, archived chats, the undo history, old transcripts, simulators, folders of other AI tools,
+databases that only their name marks as test copies, and local snapshots.
 
 Every rule is checked twice: once to decide whether you may tick the row, and again right before it is
-removed. A check that cannot run locks the row.
+removed. A check that cannot run locks the row. A row is also left alone when the second check finds a
+warning you were not shown, or finds that the folder was written to since the scan.
 
 **Review and Remove** on the overview ticks every leftover that has no warning and opens the review. Rows
-with a warning and copies of your own projects are left for you to tick.
+with a warning and copies of your own projects are left for you to tick. After a scan that could not read
+every folder it ticks nothing, and what would be deleted for good is locked, because a warning about the
+unread folders could be missing. A list older than two hours is not removed from: the window asks you to
+scan again first.
 
 ![The review before anything is removed: what is deleted for good, what goes to the Trash](docs/review.jpg)
 
@@ -72,10 +84,14 @@ The daily scan only looks. It removes nothing: you still open the window, tick a
 you turn it on, and turning it off removes the login item.
 
 The number it shows counts each folder once and leaves out your real projects and anything Sawdust never
-removes. The window shows the same number at the top.
+removes. The window splits the same total in two: what can be removed now, and what is locked.
 
-This part is new. The scan, the history and the wording are covered by `--selftest`. Starting in the
-background from a login item, reopening the window and one full daily scan were run on a test build. On
+A scan you start in the window stops a daily scan that is running, so two never run at once. A daily scan
+that has not finished after two hours is stopped.
+
+This part is new. The scan, the history and the wording are covered by `--selftest`, and stopping a daily
+scan by the app's own self-test. Starting in the background from a login item, reopening the window and one
+full daily scan were run on a test build. On
 the Mac this was built on, a menu bar manager was running, and macOS only gave the item a place in the menu
 bar once Sawdust ran from `/Applications`. The item's menu, a real login and the notification are still
 untested.
@@ -139,7 +155,8 @@ outlive its shell.
 ```
 
 `--summary` is what the daily scan runs: one scan, printed as numbers in JSON, with nothing removed.
-`--status` prints the last numbers without scanning.
+`--status` prints the last numbers without scanning. `--help` lists the commands; so does a mistyped one,
+which never starts a scan.
 
 ## How it is put together
 
@@ -148,10 +165,18 @@ outlive its shell.
 - `icon.swift` and `make-icon.sh`: draw the icon in code.
 - `build.sh`: builds `Sawdust.app`.
 
-Run the rules against throwaway folders and git projects in a temporary directory:
+Run the rules against throwaway folders and git projects in a temporary directory. This Mac's own
+simulators, databases and snapshots take no part; their rules run on canned answers:
 
 ```bash
 ./sawdust --selftest
+```
+
+`build.sh` ends by running the app's own self-test, which checks the window's logic against a stand-in for
+the script and opens no window. To run it again:
+
+```bash
+/Applications/Sawdust.app/Contents/MacOS/Sawdust --selftest
 ```
 
 ## Limits
@@ -159,6 +184,10 @@ Run the rules against throwaway folders and git projects in a temporary director
 - It knows the tools listed above. Leftovers of other tools are not found.
 - It only sees links inside the folders it looks at, so tell it where all your projects are. Folders it
   could not read are listed under Problems.
+- A folder that is being removed is searched in full for git checkouts. A `node_modules` folder further
+  inside it is only looked into where packages sit, not deeper.
+- A bare repository is kept unless every branch in it is known to be on a remote, so a row holding one is
+  usually locked.
 - Category sizes can overlap; the totals at the top count each folder once. "Selected" adds up the rows
   you ticked as listed, so a folder ticked together with something inside it counts twice. The line shown
   after a removal counts each folder once. The size of local snapshots is unknown until they are removed.

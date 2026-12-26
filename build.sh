@@ -28,3 +28,5 @@ PLIST
 # ad hoc by default; set SIGN_IDENTITY to sign with one of your own identities instead
 codesign --force --sign "${SIGN_IDENTITY:--}" "$out/$name.app"
 echo "built $out/$name.app"
+# the window's own logic against a stand-in for the script: no window, nothing outside a temporary folder
+"$app/MacOS/$name" --selftest

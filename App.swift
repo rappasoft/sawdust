@@ -3,6 +3,8 @@ import UserNotifications
 
 let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String ?? "Sawdust"
 let scriptName = "sawdust"
+/// Where the bundled script is. The app's own self-test points this at a stand-in.
+var scriptPath = Bundle.main.path(forResource: scriptName, ofType: nil)
 
 struct Item: Decodable, Identifiable {
     let id: Int
@@ -22,8 +24,13 @@ struct Category: Decodable, Identifiable {
 
 struct Disk: Decodable { let free, total: Double }
 
-/// The script's own totals: each folder counted once, real projects left out. The menu bar shows the same.
-struct Summary: Decodable { let found, removable: Double }
+/// The script's own totals: each folder counted once, real projects left out. `rows` is how many rows can be
+/// ticked, and `partial` says the scan could not read every folder.
+struct Summary: Decodable {
+    let found, removable: Double
+    let rows: Int
+    let partial: Bool
+}
 
 /// What the menu bar shows. The script decides the wording, whether a scan is due and whether to speak up.
 struct Status: Decodable {
@@ -38,7 +45,7 @@ struct Message: Decodable {
     let groups: [Category]?
     let status, problem, log: String?
     let step, steps, done, removed: Int?
-    let freed: Double?
+    let freed, fresh: Double?
     let disk: Disk?
     let summary: Summary?
     let ready, deleted, saved: Bool?
@@ -75,8 +82,20 @@ func gb(_ bytes: Double) -> String {
     /// True on a first launch, when the project folders are only a guess and nothing is saved yet.
     @Published var askFolders = false
     private var asked = false
-    /// Called when a scan in the window finishes, so the menu bar can show the new numbers.
+    /// The review sheet is up. `leftOut` is how many rows with a warning Review and Remove left unticked.
+    @Published var confirming = false
+    @Published var leftOut = 0
+    /// The list is too old to act on, and the window asks for a new scan instead.
+    @Published var askRescan = false
+    /// What was ticked before Review and Remove added its rows; nil when the user ticked by hand.
+    private var tickedBefore: Set<Int>?
+    /// When the list on screen was made, and for how long the script says it may be acted on.
+    var scannedAt: Date?
+    private var goodFor: TimeInterval = 7200
+    /// Called when a scan or a removal in the window finishes, so the menu bar can show the new numbers.
     var onFinished: (() -> Void)?
+    /// Called before a scan starts in the window. It takes over from a daily scan that is running.
+    var onScanStart: (() -> Void)?
     /// When the script last said anything. A long silence usually means macOS is asking for folder access.
     private(set) var lastMessage = Date()
     private var process: Process?
@@ -98,13 +117,19 @@ func gb(_ bytes: Double) -> String {
     var pickedItems: [Item] { items.filter { picked.contains($0.id) } }
     var shown: [Category] { categories.filter { category in items.contains { $0.group == category.title } } }
     var deleting: Bool { busy && !scanning }
+    /// Scanning, removing, or about to: a daily scan must not start now.
+    var occupied: Bool { busy || confirming }
+    /// A window left open for days would otherwise act on folders as they were back then.
+    var stale: Bool { scannedAt.map { Date().timeIntervalSince($0) > goodFor } ?? false }
 
     func scan() {
+        onScanStart?()
         process?.terminate()
         process = nil
         (items, picked, bulk, problems, buffer, result, summary) = ([], [], [], [], Data(), nil, nil)
+        (confirming, askRescan, tickedBefore, scannedAt) = (false, false, nil, nil)
         (busy, scanning, progress, status, lastMessage) = (true, true, 0, "Starting the scan...", Date())
-        guard let script = Bundle.main.path(forResource: scriptName, ofType: nil) else {
+        guard let script = scriptPath else {
             (busy, scanning, status) = (false, false, "Script missing from the app. Rebuild it.")
             return
         }
@@ -132,7 +157,10 @@ func gb(_ bytes: Double) -> String {
 
     private func ended(_ task: Process) {
         guard task === process else { return }
-        (busy, scanning, status) = (false, false, "The scanner stopped. Press Rescan.")
+        // the rows' delete steps lived in that script, so nothing on screen can be removed any more
+        (items, picked, bulk, summary, process, input) = ([], [], [], nil, nil, nil)
+        (confirming, tickedBefore, scannedAt) = (false, nil, nil)
+        (busy, scanning, status) = (false, false, "The scanner stopped, so the list was cleared. Press Rescan.")
     }
 
     private func receive(_ data: Data, from task: Process) {
@@ -151,6 +179,7 @@ func gb(_ bytes: Double) -> String {
             if let space = message.disk { disk = space }
             if let numbers = message.summary { summary = numbers }
             if let ids = message.bulk { bulk = Set(ids) }
+            if let seconds = message.fresh { goodFor = seconds }
             if let text = message.status { status = text }
             if let text = message.problem { problems.append(text) }
             if let step = message.step, let steps = message.steps { progress = Double(step - 1) / Double(steps) }
@@ -170,17 +199,45 @@ func gb(_ bytes: Double) -> String {
                     picked = []
                 } else {
                     status = "Scan finished. Nothing is removed until you confirm."
-                    onFinished?()
+                    scannedAt = Date()
                 }
+                onFinished?()  // after a removal too: the script has written down the new numbers
             }
         }
     }
 
+    /// The Review and Remove button: ticks what the script says can go without a warning, then asks.
+    func review() {
+        guard !stale else { return askRescan = true }
+        tickedBefore = picked
+        picked.formUnion(bulk)
+        (leftOut, confirming) = (warnedUnticked.count, true)
+    }
+
+    /// Remove Selected: asks about what the user ticked by hand.
+    func reviewTicked() {
+        guard !stale else { return askRescan = true }
+        (tickedBefore, leftOut, confirming) = (nil, 0, true)
+    }
+
+    /// Cancel in the review sheet. Rows the button ticked are unticked again.
+    func cancelReview() {
+        if let before = tickedBefore { picked = before }
+        (tickedBefore, confirming) = (nil, false)
+    }
+
     func delete() {
-        guard let json = try? JSONEncoder().encode(Array(picked)) else { return }
+        (tickedBefore, confirming) = (nil, false)
+        guard process?.isRunning == true, let input, let json = try? JSONEncoder().encode(Array(picked)) else {
+            return
+        }
         (busy, status, result) = (true, "Checking each item again, then removing it...", nil)
         problemsBefore = problems.count
-        input?.write(json + Data([10]))
+        do {
+            try input.write(contentsOf: json + Data([10]))
+        } catch {  // the script went away between the check and the write
+            (busy, status) = (false, "The scanner stopped. Press Rescan.")
+        }
     }
 
     func chooseFolders() {
@@ -196,9 +253,7 @@ func gb(_ bytes: Double) -> String {
 
     /// Saves where the projects are, so the next launch does not have to guess.
     @discardableResult func saveFolders(_ paths: [String]) -> Bool {
-        guard !paths.isEmpty, let script = Bundle.main.path(forResource: scriptName, ofType: nil) else {
-            return false
-        }
+        guard !paths.isEmpty, let script = scriptPath else { return false }
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
         task.arguments = [script, "--set-folders"] + paths
@@ -225,23 +280,40 @@ func gb(_ bytes: Double) -> String {
     /// True while the window is scanning or removing, so two scans never run at once.
     var isBusy: () -> Bool = { false }
     private var timer: Timer?
-    private let testing = ProcessInfo.processInfo.environment["SAWDUST_AGENTS"] != nil
+    /// The daily scan that is running, if any.
+    private var running: Process?
+    /// Seconds a daily scan may take. One that stands still must not keep the window's buttons off for good.
+    static var limit: TimeInterval = 2 * 3600
+    /// Where the login item is written instead of ~/Library/LaunchAgents. Set for tests, which also show
+    /// no notifications.
+    private let agents: URL?
+    private var testing: Bool { agents != nil }
 
     /// The login item: a launchd file that starts the app in the menu bar. It exists exactly while the
-    /// switch is on. SAWDUST_AGENTS points it somewhere else for tests.
+    /// switch is on.
     private var agentFile: URL {
-        let folder = ProcessInfo.processInfo.environment["SAWDUST_AGENTS"].map { URL(fileURLWithPath: $0) }
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents")
-        return folder.appendingPathComponent("\(Bundle.main.bundleIdentifier ?? "local.sawdust").daily.plist")
+        (agents ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents"))
+            .appendingPathComponent("\(Bundle.main.bundleIdentifier ?? "local.sawdust").daily.plist")
     }
 
-    init() {
+    init(agents: URL? = ProcessInfo.processInfo.environment["SAWDUST_AGENTS"].map { URL(fileURLWithPath: $0) }) {
+        self.agents = agents
         enabled = FileManager.default.fileExists(atPath: agentFile.path)
+    }
+
+    /// Points the login item at this copy of the app, but only when the copy it names is gone, for example
+    /// because the app was moved. Starting another copy must not take the login item over.
+    func repairAgent() {
+        let job = (try? Data(contentsOf: agentFile)).flatMap {
+            try? PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any]
+        }
+        let program = (job?["ProgramArguments"] as? [String])?.first
+        if program.map({ !FileManager.default.isExecutableFile(atPath: $0) }) ?? true { writeAgent() }
     }
 
     func start() {
         guard enabled else { return }
-        writeAgent()  // the app may have moved since the switch was turned on
+        repairAgent()
         refresh()
         timer?.invalidate()
         // hourly, because sleep breaks a 24 hour timer; the script says whether a scan is due
@@ -307,11 +379,23 @@ func gb(_ bytes: Double) -> String {
         guard !scanning else { return }
         scanning = true
         onChange?()
-        run(["--summary"], lowPriority: true) { [weak self] status in
-            guard let self else { return }
-            self.scanning = false
+        guard !testing else { return summarize(mayNotify: false) }
+        UNUserNotificationCenter.current().getNotificationSettings { [weak self] settings in
+            let allowed = [.authorized, .provisional].contains(settings.authorizationStatus)
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.summarize(mayNotify: allowed) } }
+        }
+    }
+
+    /// When no notice can be shown, the script is told, so it does not write the number down as seen.
+    static func summaryArguments(mayNotify: Bool) -> [String] { ["--summary"] + (mayNotify ? [] : ["--no-notice"]) }
+
+    private func summarize(mayNotify: Bool) {
+        var started: Process?
+        started = run(Self.summaryArguments(mayNotify: mayNotify), lowPriority: true) { [weak self] status in
+            guard let self, self.running === started else { return }  // stopped: cancel() has tidied up
+            (self.running, self.scanning) = (nil, false)
             if let status { self.status = status }
-            if let text = status?.notice, !self.testing {
+            if let text = status?.notice, mayNotify {
                 let content = UNMutableNotificationContent()
                 content.title = appName
                 content.body = text
@@ -320,10 +404,33 @@ func gb(_ bytes: Double) -> String {
             }
             self.onChange?()
         }
+        running = started
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.limit) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, let started, self.running === started else { return }
+                self.cancel()
+                self.problem = "The daily scan did not finish in time and was stopped. Press Rescan to look now."
+                self.onChange?()
+            }
+        }
     }
 
-    private func run(_ arguments: [String], lowPriority: Bool = false, then: @escaping (Status?) -> Void) {
-        guard let script = Bundle.main.path(forResource: scriptName, ofType: nil) else { return then(nil) }
+    /// Stops a daily scan that is running. It only looks, so it can end at any point.
+    func cancel() {
+        guard let task = running else { return }
+        running = nil
+        task.terminate()
+        task.waitUntilExit()  // a moment: told to stop, the script stops at once and takes its command along
+        scanning = false
+        onChange?()
+    }
+
+    @discardableResult
+    private func run(_ arguments: [String], lowPriority: Bool = false, then: @escaping (Status?) -> Void) -> Process? {
+        guard let script = scriptPath else {
+            then(nil)
+            return nil
+        }
         let task = Process(), out = Pipe()
         // a scan is minutes of disk work, so the daily one runs in the background band
         task.executableURL = URL(fileURLWithPath: lowPriority ? "/usr/sbin/taskpolicy" : "/usr/bin/python3")
@@ -336,8 +443,10 @@ func gb(_ bytes: Double) -> String {
         }
         do {
             try task.run()
+            return task
         } catch {
             then(nil)
+            return nil
         }
     }
 }
@@ -469,10 +578,9 @@ struct OverviewView: View {
     @ObservedObject var scanner: Scanner
     @ObservedObject var daily: DailyScan
     @Binding var selection: String?
-    /// Ticks what can go without a warning and opens the review sheet.
-    let review: () -> Void
 
     var body: some View {
+        let partial = scanner.summary?.partial == true
         // the script's totals count each folder once and leave out real projects; the menu bar shows the same
         let canGo = scanner.summary?.removable ?? 0
         let locked = scanner.summary.map { max(0, $0.found - $0.removable) } ?? 0
@@ -492,6 +600,13 @@ struct OverviewView: View {
                     .padding(10)
                     .background(Color.green.opacity(0.15), in: RoundedRectangle(cornerRadius: 8))
                 }
+                if partial && !scanner.scanning {
+                    Label("This scan could not read every folder, so the totals may be low and Review and Remove "
+                          + "ticks nothing. See Problems, then press Rescan.",
+                          systemImage: "exclamationmark.triangle.fill")
+                        .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.yellow.opacity(0.18), in: RoundedRectangle(cornerRadius: 8))
+                }
                 if let disk = scanner.disk {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("\(gb(disk.free)) free of \(gb(disk.total))").font(.title2.bold())
@@ -510,10 +625,13 @@ struct OverviewView: View {
                 }
                 HStack(spacing: 12) {
                     Tile(title: "Can remove now", value: gb(canGo),
-                         detail: "\(count(scanner.available.count)) you can tick", color: .green) {
-                        Button("Review and Remove...", action: review)
+                         detail: "\(count(scanner.summary?.rows ?? 0)) you can tick", color: .green) {
+                        Button("Review and Remove...") { scanner.review() }
                             .disabled(scanner.bulk.isEmpty || scanner.busy || daily.scanning)
-                            .help(scanner.scanning || daily.scanning ? "Available when the scan finishes"
+                            .help(scanner.scanning ? "Available when the scan finishes"
+                                  : daily.scanning ? "Available when the daily scan finishes. Rescan scans here now."
+                                  : partial ? "The scan could not read every folder, so nothing is ticked for you. "
+                                              + "See Problems, then press Rescan."
                                   : scanner.bulk.isEmpty
                                   ? "Everything left has a warning or is one of your own projects. Tick those yourself."
                                   : "Ticks everything that can go without a warning, then shows the list. "
@@ -686,12 +804,11 @@ struct CategoryView: View {
 /// The one destructive step. It lists every item by name, says which cannot be undone, and Return cancels.
 struct ConfirmView: View {
     @ObservedObject var scanner: Scanner
-    @Binding var isPresented: Bool
-    /// How many rows with a warning the Review and Remove button left unticked. 0 when the user ticked by hand.
-    var leftOut = 0
+    @ObservedObject var daily: DailyScan
     @State private var understood = false
 
     var body: some View {
+        let leftOut = scanner.leftOut  // rows with a warning that Review and Remove left unticked
         let gone = scanner.pickedItems.filter(\.forGood)
         let trash = scanner.pickedItems.filter { !$0.forGood }
         VStack(alignment: .leading, spacing: 12) {
@@ -725,6 +842,11 @@ struct ConfirmView: View {
                       + "tick it yourself if you want it gone.", systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.yellow).fixedSize(horizontal: false, vertical: true)
             }
+            if scanner.summary?.partial == true {
+                Label("This scan could not read every folder, so a warning about what is in them may be missing. "
+                      + "See Problems.", systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.yellow).fixedSize(horizontal: false, vertical: true)
+            }
             Text("Each item is checked again right before it is removed. Anything in use, holding unsaved work, "
                  + "or needed by something else is skipped and listed under Problems.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -735,13 +857,12 @@ struct ConfirmView: View {
             HStack {
                 Spacer()
                 // Esc and Return both cancel, so a stray key press never removes anything
-                Button("") { isPresented = false }.keyboardShortcut(.cancelAction)
+                Button("") { scanner.cancelReview() }.keyboardShortcut(.cancelAction)
                     .frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
-                Button("Cancel") { isPresented = false }.keyboardShortcut(.defaultAction)
-                Button("Remove \(count(scanner.picked.count))", role: .destructive) {
-                    isPresented = false
-                    scanner.delete()
-                }.disabled(!gone.isEmpty && !understood)
+                Button("Cancel") { scanner.cancelReview() }.keyboardShortcut(.defaultAction)
+                // a daily scan cannot start while this sheet is up; should one run anyway, nothing is removed
+                Button("Remove \(count(scanner.picked.count))", role: .destructive) { scanner.delete() }
+                    .disabled((!gone.isEmpty && !understood) || daily.scanning)
             }
         }
         .padding(20)
@@ -765,8 +886,6 @@ struct ContentView: View {
     @ObservedObject var scanner: Scanner
     @ObservedObject var daily: DailyScan
     @State private var selection: String? = "Overview"
-    @State private var confirming = false
-    @State private var leftOut = 0
 
     var body: some View {
         VStack(spacing: 0) {
@@ -796,19 +915,16 @@ struct ContentView: View {
                 } else if let title = selection, let category = scanner.category(title) {
                     CategoryView(scanner: scanner, category: category).id(title)
                 } else {
-                    OverviewView(scanner: scanner, daily: daily, selection: $selection) {
-                        scanner.picked.formUnion(scanner.bulk)
-                        leftOut = scanner.warnedUnticked.count
-                        confirming = true
-                    }
+                    OverviewView(scanner: scanner, daily: daily, selection: $selection)
                 }
             }
             .toolbar {
                 ToolbarItemGroup {
-                    // stopping the script in the middle of a removal could leave an item half removed, and two
-                    // scans at once would each see the other's open files as "in use"
+                    // stopping the script in the middle of a removal could leave an item half removed. A scan
+                    // started here stops a daily scan first: two at once would each see the other's open
+                    // files as "in use"
                     Button("Project Folders...") { scanner.chooseFolders() }
-                        .disabled(scanner.busy || daily.scanning)
+                        .disabled(scanner.busy)
                     Button { scanner.scan() } label: {
                         if scanner.scanning {
                             HStack(spacing: 6) {
@@ -819,8 +935,8 @@ struct ContentView: View {
                             Text("Rescan")
                         }
                     }
-                    .disabled(scanner.busy || daily.scanning)
-                    .help(daily.scanning ? "The daily scan is running. Rescan when it finishes." : "Look again")
+                    .disabled(scanner.busy)
+                    .help(daily.scanning ? "Scans here now. The daily scan that is running stops." : "Look again")
                 }
             }
             Divider()
@@ -832,15 +948,23 @@ struct ContentView: View {
                 Spacer()
                 Text("\(scanner.picked.count) selected, \(scanner.label(scanner.pickedItems))")
                 Button("Clear") { scanner.picked = [] }.disabled(scanner.picked.isEmpty || scanner.deleting)
-                Button("Remove Selected...", role: .destructive) { (leftOut, confirming) = (0, true) }
+                Button("Remove Selected...", role: .destructive) { scanner.reviewTicked() }
                     .disabled(scanner.picked.isEmpty || scanner.busy || daily.scanning)
-                    .help(scanner.scanning || daily.scanning ? "Available when the scan finishes"
+                    .help(scanner.scanning ? "Available when the scan finishes"
+                          : daily.scanning ? "Available when the daily scan finishes. Rescan scans here now."
                           : "Shows everything ticked and asks before removing it")
             }.padding(12)
         }
         .frame(minWidth: 1000, minHeight: 620)
-        .sheet(isPresented: $confirming) {
-            ConfirmView(scanner: scanner, isPresented: $confirming, leftOut: leftOut)
+        .sheet(isPresented: $scanner.confirming) {
+            ConfirmView(scanner: scanner, daily: daily)
+        }
+        .alert("This list is too old to remove from", isPresented: $scanner.askRescan) {
+            Button("Scan Again") { scanner.scan() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("It was made \(scanner.scannedAt?.formatted(.relative(presentation: .named)) ?? "a while ago"), "
+                 + "and folders may have changed since. Scan again, then pick what to remove.")
         }
         .alert("Where are your projects?", isPresented: $scanner.askFolders) {
             Button("Choose Folders...") { scanner.chooseFolders() }
@@ -862,6 +986,8 @@ struct ContentView: View {
 @main @MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                                           UNUserNotificationCenterDelegate {
     static func main() {
+        signal(SIGPIPE, SIG_IGN)  // writing to a script that is gone must fail as an error, not end the app
+        if CommandLine.arguments.contains("--selftest") { exit(selfTest() ? 0 : 1) }
         let delegate = AppDelegate()
         NSApplication.shared.delegate = delegate
         NSApplication.shared.run()
@@ -877,7 +1003,8 @@ struct ContentView: View {
         buildMainMenu()
         UNUserNotificationCenter.current().delegate = self
         scanner.onFinished = { [weak self] in self?.daily.refresh() }
-        daily.isBusy = { [weak self] in self?.scanner.busy ?? false }
+        scanner.onScanStart = { [weak self] in self?.daily.cancel() }
+        daily.isBusy = { [weak self] in self?.scanner.occupied ?? false }
         daily.onChange = { [weak self] in self?.showStatusItem() }
         showStatusItem()
         daily.start()
@@ -906,7 +1033,7 @@ struct ContentView: View {
             made.setFrameAutosaveName("main")
             window = made
             scanner.scan()
-        } else if windowWasClosed && !scanner.busy && !daily.scanning {
+        } else if windowWasClosed && !scanner.busy {
             scanner.scan()  // with the daily scan on the app runs for days, so the old list would be stale
         }
         windowWasClosed = false
@@ -972,7 +1099,7 @@ struct ContentView: View {
 
     @objc private func scanNow() {
         // the menu is not rebuilt when the window starts scanning, so ask at the moment of the click
-        if scanner.busy { NSSound.beep() } else { daily.scanNow() }
+        if scanner.occupied { NSSound.beep() } else { daily.scanNow() }
     }
     @objc private func openMain() { showWindow() }
     @objc private func turnOff() {
@@ -1018,4 +1145,147 @@ struct ContentView: View {
         NSApp.mainMenu = main
         NSApp.windowsMenu = windows
     }
+}
+
+/// `Sawdust --selftest`: the window's own logic against a stand-in for the script. It opens no window, shows
+/// no notification, and writes only inside a temporary folder.
+@MainActor func selfTest() -> Bool {
+    let files = FileManager.default
+    let folder = files.temporaryDirectory.appendingPathComponent("sawdust-selftest-\(getpid())")
+    try? files.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? files.removeItem(at: folder) }
+    // lists three rows, removes what it is sent, and goes away when sent nothing. --summary never ends
+    let standIn = """
+    import json, os, sys, time
+    here = os.path.dirname(os.path.abspath(__file__))
+    open(os.path.join(here, "calls"), "a").write(" ".join(sys.argv[1:]) + "\\n")
+    def send(**message): print(json.dumps(message), flush=True)
+    def numbers(rows): return dict(found=30, removable=10 * rows, rows=rows, partial=False)
+    if "--status" in sys.argv:
+        send(title="1.0 GB", lines=["one line"], due=False)
+    elif "--summary" in sys.argv:
+        open(os.path.join(here, "pid"), "w").write(str(os.getpid()) + "\\n")
+        time.sleep(600)
+    else:
+        send(folders=[], saved=True, disk=dict(free=1, total=2), log="", fresh=7200,
+             groups=[dict(title="Caches and logs", blurb="")])
+        for number, caution in enumerate(["", "", "read this first"]):
+            send(item=dict(id=number, group="Caches and logs", name=f"/row/{number}", path=None, size=10,
+                           text="10 bytes", note="", caution=caution, reason="", fix="", safe=False, how="trash"))
+        send(ready=True, disk=dict(free=1, total=2), summary=numbers(3), bulk=[0, 1])
+        for line in sys.stdin:
+            picks = json.loads(line)
+            if not picks: sys.exit(3)
+            for pick in picks: send(done=pick)
+            send(ready=True, deleted=True, removed=len(picks), freed=10 * len(picks), disk=dict(free=1, total=2),
+                 summary=numbers(3 - len(picks)), bulk=[])
+    """
+    let script = folder.appendingPathComponent("stand-in")
+    try? standIn.write(to: script, atomically: true, encoding: .utf8)
+    scriptPath = script.path
+
+    var failed: [String] = []
+    func expect(_ holds: Bool, _ what: String) { if !holds { failed.append(what) } }
+    func wait(_ seconds: Double = 20, until done: () -> Bool) -> Bool {
+        let end = Date().addingTimeInterval(seconds)
+        while !done() && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+        return done()
+    }
+
+    // a scan: its rows and numbers arrive, and a daily scan is told to make way
+    let scanner = Scanner()
+    var finished = 0, madeWay = 0
+    scanner.onFinished = { finished += 1 }
+    scanner.onScanStart = { madeWay += 1 }
+    scanner.scan()
+    expect(wait { !scanner.busy && scanner.items.count == 3 }, "a scan lists its rows")
+    expect(madeWay == 1 && finished == 1, "a scan makes a daily scan stop first, and reports when it is done")
+    expect(scanner.summary?.rows == 3 && scanner.summary?.partial == false && scanner.bulk == [0, 1],
+           "the script's numbers and its rows for the button are taken over")
+
+    // Review and Remove ticks the script's rows; Cancel unticks them again and keeps what was ticked by hand
+    scanner.review()
+    expect(scanner.confirming && scanner.occupied && scanner.picked == [0, 1] && scanner.leftOut == 1,
+           "the button ticks the rows without a warning and counts the one it left")
+    scanner.cancelReview()
+    expect(!scanner.confirming && scanner.picked.isEmpty, "cancelling the review unticks what the button ticked")
+    scanner.picked = [2]
+    scanner.review()
+    scanner.cancelReview()
+    expect(scanner.picked == [2], "cancelling keeps a row that was ticked by hand")
+    scanner.reviewTicked()
+    scanner.cancelReview()
+    expect(scanner.picked == [2], "cancelling a review of hand-ticked rows changes nothing")
+
+    // a list older than the script allows is not acted on
+    scanner.scannedAt = Date(timeIntervalSinceNow: -7201)
+    scanner.review()
+    expect(scanner.askRescan && !scanner.confirming && scanner.picked == [2], "an old list asks for a new scan")
+    scanner.askRescan = false
+    scanner.reviewTicked()
+    expect(scanner.askRescan && !scanner.confirming, "an old list asks for a new scan before hand-ticked rows too")
+    (scanner.askRescan, scanner.scannedAt, scanner.picked) = (false, Date(), [])
+
+    // a removal: the rows go, the result is the script's, and the menu bar is told
+    scanner.review()
+    scanner.delete()
+    expect(!scanner.confirming && wait { !scanner.busy && scanner.items.count == 1 }, "a removal takes its rows away")
+    expect(scanner.result?.hasPrefix("Removed 2 items") == true && scanner.picked.isEmpty && scanner.summary?.rows == 1,
+           "a removal shows the script's count")
+    expect(finished == 2, "the menu bar is told after a removal too")
+
+    // the script goes away: nothing stays on screen to remove, and Remove does nothing
+    scanner.delete()  // nothing ticked, which makes the stand-in exit
+    expect(wait { scanner.status.contains("stopped") }, "a script that goes away is noticed")
+    expect(scanner.items.isEmpty && scanner.bulk.isEmpty && !scanner.busy, "its rows are cleared")
+    scanner.picked = [2]
+    scanner.delete()
+    expect(!scanner.busy, "Remove does nothing once the script is gone")
+
+    // the login item is only repaired when the app it names is gone
+    let agents = folder.appendingPathComponent("agents")
+    let agent = agents.appendingPathComponent("\(Bundle.main.bundleIdentifier ?? "local.sawdust").daily.plist")
+    func name(_ program: String) {
+        try? files.createDirectory(at: agents, withIntermediateDirectories: true)
+        try? PropertyListSerialization.data(fromPropertyList: ["ProgramArguments": [program, "--background"]],
+                                            format: .xml, options: 0).write(to: agent)
+    }
+    func named() -> String? {
+        let job = (try? Data(contentsOf: agent)).flatMap {
+            try? PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any]
+        }
+        return (job?["ProgramArguments"] as? [String])?.first
+    }
+    name("/usr/bin/true")
+    let daily = DailyScan(agents: agents)
+    daily.repairAgent()
+    expect(daily.enabled && named() == "/usr/bin/true", "another copy of the app leaves the login item alone")
+    name("/no/such/Sawdust")
+    daily.repairAgent()
+    expect(named() != nil && named() == Bundle.main.executablePath, "a login item naming a missing app is repaired")
+
+    // a daily scan can be stopped, is stopped when it takes too long, and says when no notice can be shown
+    let pidFile = folder.appendingPathComponent("pid")
+    func pid() -> Int32? {
+        (try? String(contentsOf: pidFile, encoding: .utf8)).flatMap { $0.hasSuffix("\n") ? Int32($0.dropLast()) : nil }
+    }
+    daily.scanNow()
+    expect(wait { pid() != nil } && daily.scanning, "a daily scan starts")
+    let first = pid() ?? 0
+    daily.cancel()
+    expect(!daily.scanning && first > 0 && wait(5) { kill(first, 0) != 0 }, "a daily scan that is cancelled stops")
+    let calls = (try? String(contentsOf: folder.appendingPathComponent("calls"), encoding: .utf8)) ?? ""
+    expect(calls.contains("--summary --no-notice"), "a scan that can show no notice says so to the script")
+    expect(DailyScan.summaryArguments(mayNotify: true) == ["--summary"], "one that can show a notice does not")
+    try? files.removeItem(at: pidFile)
+    DailyScan.limit = 1
+    daily.scanNow()
+    expect(wait { pid() != nil }, "a second daily scan starts")
+    let second = pid() ?? 0
+    expect(wait(10) { !daily.scanning } && daily.problem != nil && second > 0 && wait(5) { kill(second, 0) != 0 },
+           "a daily scan that takes too long is stopped and says so")
+
+    failed.forEach { print("FAILED: \($0)") }
+    if failed.isEmpty { print("app selftest ok") }
+    return failed.isEmpty
 }
