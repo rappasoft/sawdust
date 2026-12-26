@@ -695,7 +695,13 @@ struct ConfirmView: View {
         let gone = scanner.pickedItems.filter(\.forGood)
         let trash = scanner.pickedItems.filter { !$0.forGood }
         VStack(alignment: .leading, spacing: 12) {
-            Text("Remove \(count(scanner.picked.count))?").font(.title2.bold())
+            Text("Remove \(count(scanner.picked.count)), \(scanner.label(scanner.pickedItems))?").font(.title2.bold())
+            if !gone.isEmpty && !trash.isEmpty {
+                // the two parts are sections of one long list, and only the first is in view without scrolling
+                Text("\(scanner.label(gone)) is deleted for good and \(scanner.label(trash)) goes to the Trash. "
+                     + "Scroll the list for the second part.")
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             List {
                 if !gone.isEmpty {
                     Section {

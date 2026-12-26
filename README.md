@@ -56,8 +56,8 @@ with a warning and copies of your own projects are left for you to tick.
 
 ![The review before anything is removed: what is deleted for good, what goes to the Trash](docs/review.jpg)
 
-Before anything happens you see every item by name, split into what is deleted for good and what goes to
-the Trash. Items deleted for good need a separate tick, and pressing Return cancels.
+Before anything happens you see the total and every item by name, split into what is deleted for good and
+what goes to the Trash. Items deleted for good need a separate tick, and pressing Return cancels.
 
 Everything removed is written to `~/Library/Logs/sawdust.log`, with where it went.
 
