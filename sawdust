@@ -312,6 +312,9 @@ def empty_folder(folder):
     log(f"emptied {folder}")
 
 
+_touched = set()  # folders that only lost what this run removed from them
+
+
 def trash(*paths, bin_dir=None):
     """Move to the Trash. `bin_dir` is only for tests."""
     for path in paths:
@@ -319,6 +322,7 @@ def trash(*paths, bin_dir=None):
             raise RuntimeError("it is a link, left alone")
         if not os.path.exists(path):
             raise RuntimeError("it is already gone")
+        _touched.add(os.path.dirname(os.path.realpath(path)))
         if bin_dir:
             os.rename(path, Path(bin_dir) / f"{Path(path).name}-{time.time_ns()}")
         elif os.path.exists(TRASH_TOOL):
@@ -611,12 +615,21 @@ def lately(minutes):
     return f"in the last {RECENT_MINUTES // 60} hours" if minutes == RECENT_MINUTES else "since the scan"
 
 
+def written(top, minutes, *first):
+    """Anything under `top` written to in the last minutes. A folder that only lost what this run removed
+    from it does not count: taking a project's node_modules must not lock its Pods as "just changed"."""
+    ours = []
+    for folder in sorted(_touched):
+        ours += ["-not", "-path", re.sub(r"([*?\[\\])", r"\\\1", folder)]
+    return ask("find", top, *first, "-mmin", f"-{minutes}", *ours, "-print", "-quit")
+
+
 def in_use(folder, fresh=False):
     """Why a folder looks busy, or None."""
     if has_open(folder, fresh):
         return "in use right now"
     minutes = window(fresh)
-    if ask("find", os.path.realpath(folder), "-mmin", f"-{minutes}", "-print", "-quit"):
+    if written(os.path.realpath(folder), minutes):
         return f"changed {lately(minutes)}"
     return None
 
@@ -629,7 +642,7 @@ def project_busy(folder, fresh=False):
     if has_open(top, fresh):
         return "its project is open in a running program"
     minutes = window(fresh)
-    if ask("find", top, *named(REBUILDABLE), "-prune", "-o", "-mmin", f"-{minutes}", "-print", "-quit"):
+    if written(top, minutes, *named(REBUILDABLE), "-prune", "-o"):
         return f"its project changed {lately(minutes)}"
     return in_use(folder, fresh)
 
@@ -2563,6 +2576,10 @@ def run_selftest(temp, real_trash):
     (HOME / ".cursor/settings").write_text("x")
     (HOME / ".codex/generated_images").mkdir()
     (HOME / ".codex/generated_images/made.png").write_text("x")
+    with open(app_repo / ".git/info/exclude", "a") as file:
+        file.write(".next/\n")
+    (app_repo / ".next").mkdir()  # a second folder of the same project that can be made again
+    (app_repo / ".next/page.js").write_text("x")
     age(projects, codex, TEMP, HOME / ".codex", HOME / ".cursor", HOME / ".claude")
     rows = {x["name"]: x for x in scan()}
     assert not _partial and rows[str(app_repo)]["leftover"] and summarize(list(rows.values()))["found"] > 0
@@ -2604,6 +2621,12 @@ def run_selftest(temp, real_trash):
     assert not _index
     deps["delete"]()
     assert not (app_repo / "node_modules").exists() and (app_repo / "package.json").exists() and "tree" in _index
+    # taking node_modules changed the project folder itself. That must not lock the project's other folders
+    # as "just changed", or one removal would only ever take one folder per project
+    assert build_state(app_repo / ".next", fresh=True) == (None, "")
+    (app_repo / "written-since.txt").write_text("someone else's change still counts")
+    assert build_state(app_repo / ".next", fresh=True)[0] == "its project changed in the last 2 hours"
+    (app_repo / "written-since.txt").unlink()
 
     # a folder that cannot be read locks what holds it, and the walk reports it
     secret = projects / "user/secret"

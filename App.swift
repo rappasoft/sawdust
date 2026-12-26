@@ -109,6 +109,11 @@ func gb(_ bytes: Double) -> String {
     func label(_ rows: [Item]) -> String {
         rows.isEmpty || rows.contains { $0.size != nil } ? gb(size(rows)) : "size unknown"
     }
+    /// "12 GB can go". Where no size is known it leads with what can be done: "can go, size unknown".
+    func canGo(_ rows: [Item]) -> String {
+        let size = label(rows)
+        return size == "size unknown" ? "can go, \(size)" : "\(size) can go"
+    }
     func category(_ title: String) -> Category? { categories.first { $0.title == title } }
     var available: [Item] { items.filter(\.deletable) }
     /// Rows the Review and Remove button leaves alone because they carry a warning.
@@ -663,7 +668,7 @@ struct OverviewView: View {
                             HStack {
                                 Text(category.title)
                                 Spacer()
-                                Text("\(scanner.label(open)) can go").foregroundStyle(.green)
+                                Text(scanner.canGo(open)).foregroundStyle(.green)
                                 if shut > 0 { Text("\(gb(shut)) locked").foregroundStyle(.orange) }
                                 Image(systemName: "chevron.right").foregroundStyle(.secondary)
                             }
@@ -775,7 +780,9 @@ struct CategoryView: View {
                             .foregroundStyle(.secondary).lineLimit(1)
                     }
                 } else {
-                    Text("\(scanner.label(open)) can be removed in \(count(open.count)).")
+                    Text(scanner.label(open) == "size unknown"
+                         ? "\(count(open.count)) can be removed. The size is not known until it is gone."
+                         : "\(scanner.label(open)) can be removed in \(count(open.count)).")
                 }
                 if !locked.isEmpty {
                     Label("\(locked.count) locked (\(gb(scanner.size(locked)))). The reason is under each one. "
@@ -1202,6 +1209,14 @@ struct ContentView: View {
     expect(madeWay == 1 && finished == 1, "a scan makes a daily scan stop first, and reports when it is done")
     expect(scanner.summary?.rows == 3 && scanner.summary?.partial == false && scanner.bulk == [0, 1],
            "the script's numbers and its rows for the button are taken over")
+
+    // a row with no known size says what can be done first, so it does not read "size unknown can go"
+    let unsized = try? JSONDecoder().decode(Item.self, from: Data("""
+        {"id": 9, "group": "g", "name": "n", "text": "?", "note": "", "caution": "", "reason": "", "fix": "",
+         "how": "gone", "path": null, "size": null, "safe": false}
+        """.utf8))
+    expect(unsized.map { scanner.canGo([$0]) } == "can go, size unknown" && scanner.canGo(scanner.items).hasSuffix(" can go"),
+           "a row of unknown size reads 'can go, size unknown'")
 
     // Review and Remove ticks the script's rows; Cancel unticks them again and keeps what was ticked by hand
     scanner.review()
